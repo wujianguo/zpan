@@ -49,6 +49,7 @@ def public(path, method="GET"):
     request = urllib.request.Request(
         ORIGIN + path, method=method, headers={
             "User-Agent": "zpan-production-verifier/1.0",
+            "Cache-Control": "no-cache",
         },
     )
     try:
@@ -60,7 +61,9 @@ def public(path, method="GET"):
 
 
 def public_config():
-    status, _, body = public("/api/configz")
+    # A unique query avoids a pre-deployment response cached by the CDN.
+    observed = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    status, _, body = public(f"/api/configz?deployment_check={observed}")
     require(status == 200, f"Public configuration is unavailable: HTTP {status}")
     config = json.loads(body)
     return {"auth": config["auth"], "services": config["services"]}
@@ -153,7 +156,14 @@ def postflight():
     after = metadata()
     for name, count in before["row_counts"].items():
         require(after["row_counts"][name] >= count, f"Production row count decreased: {name}")
-    require(after["public_config"] == before["public_config"], "Public auth/WebDAV settings changed")
+    require(after["public_config"]["auth"] == before["public_config"]["auth"], "Public authentication settings changed")
+    require(
+        after["public_config"]["services"]["webdav"] == before["public_config"]["services"]["webdav"],
+        "Public WebDAV settings changed",
+    )
+    # New release capabilities can extend services; require the current route
+    # shape as well as unchanged user settings, rather than accepting old JSON.
+    require(after["public_config"]["services"].get("archive", {}).get("enabled") is True, "Current archive capability missing")
     expected = json.loads(Path("public/deployment.json").read_text())
     status, _, body = public("/deployment.json")
     require(status == 200 and json.loads(body) == expected, "Production build provenance mismatch")
