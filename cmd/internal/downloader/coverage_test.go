@@ -3,6 +3,7 @@ package downloader
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -72,11 +73,11 @@ func TestRuntimeMapperPreservesFullDetail(t *testing.T) {
 		Message:     "ok",
 		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
 		Progress:    &RuntimeProgress{Download: TransferProgress{Bytes: 80, TotalBytes: &total, Bps: downBps}, Upload: TransferProgress{Bytes: 40, TotalBytes: &total, Bps: upBps}},
-		ETASeconds:  ptrInt64(5),
-		Connections: ptrInt64(9),
-		Torrent:     &TorrentRuntime{InfoHash: "abc", Name: "torrent", Seeders: ptrInt64(10), Leechers: ptrInt64(2), Peers: ptrInt64(12)},
+		ETASeconds:  new(int64(5)),
+		Connections: new(int64(9)),
+		Torrent:     &TorrentRuntime{InfoHash: "abc", Name: "torrent", Seeders: new(int64(10)), Leechers: new(int64(2)), Peers: new(int64(12))},
 		Seeding:     &SeedingRuntime{Enabled: &enabled, Active: &active, UploadedBytes: &uploaded, UploadBytesPerSecond: &upBps, Ratio: &ratio, StartedAt: "start", ExpiresAt: "end"},
-		Trackers:    []Tracker{{URL: "udp://tracker", Status: "working", Peers: ptrInt64(3), Seeds: ptrInt64(2), Leechers: ptrInt64(1), Message: "ok"}},
+		Trackers:    []Tracker{{URL: "udp://tracker", Status: "working", Peers: new(int64(3)), Seeds: new(int64(2)), Leechers: new(int64(1)), Message: "ok"}},
 		Peers:       []Peer{{Address: "1.1.1.1:6881", Client: "peer", CountryCode: "US", RegionCode: "CA", Progress: &progress, DownloadBps: &downBps, UploadBps: &upBps}},
 		Files:       []File{{Path: "movie.mkv", Size: total, CompletedBytes: &completed, Selected: &selected}},
 	}
@@ -522,7 +523,7 @@ func TestDirectoryUploadSuccessCreatesTree(t *testing.T) {
 			Upload: testUploadInstructions("session", 1, uploadServer.URL),
 		},
 	}
-	uploader := NewUploader(api, nil)
+	uploader := NewUploader(api, nil, nil)
 	id, err := uploader.Upload(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), clientTaskWithUploadToken("task-1", "uploading"), Result{
 		Path:  root,
 		Name:  "album",
@@ -557,7 +558,7 @@ func TestCollectDirectoryEntriesSkipsHiddenTrees(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "visible.txt"), []byte("visible"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := collectDirectoryEntries(root)
+	entries, err := collectDirectoryEntries(root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,8 +585,8 @@ func TestUploadObjectSlicesTailPartAndMissingETag(t *testing.T) {
 	defer uploadServer.Close()
 
 	path := writeTempFile(t, "hello")
-	uploader := NewUploader(&recordingAPI{}, nil)
-	err := uploader.uploadObjectSlices(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), clientTaskWithUploadToken("task-1", "uploading"), client.ObjectDraft{
+	uploader := NewUploader(&recordingAPI{}, nil, nil)
+	_, err := uploader.uploadObjectSlices(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), clientTaskWithUploadToken("task-1", "uploading"), client.ObjectDraft{
 		ID: "object-1",
 		Upload: &client.ObjectUploadInstructions{
 			SessionID: "session",
@@ -636,6 +637,7 @@ func TestUploadAndCompleteHandlesCanceledUploadStates(t *testing.T) {
 			api := &recordingAPI{}
 			runner := NewTaskRunnerWithAPI(config.Config{}, api)
 			runner.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+			runner.downloader = NewManagerWithDownloader(&recordingEngine{})
 			ctx, cancel := context.WithCancelCause(context.Background())
 			tc.cancel(cancel)
 
@@ -955,15 +957,23 @@ func (a *happyPathAPI) UpdateTask(_ context.Context, id string, patch client.Tas
 	return task, nil
 }
 
-func (a *happyPathAPI) CreateFolder(context.Context, string, string, string) (client.ObjectDraft, error) {
+func (a *happyPathAPI) CreateFolder(context.Context, string, string, string, client.OnConflict) (client.ObjectDraft, error) {
 	return client.ObjectDraft{}, errors.New("unexpected folder creation")
 }
 
-func (a *happyPathAPI) CreateObject(context.Context, string, string, int64, string) (client.ObjectDraft, error) {
+func (a *happyPathAPI) CreateObject(context.Context, string, string, int64, string, client.OnConflict, string) (client.ObjectDraft, error) {
 	return a.draft, nil
 }
 
-func (a *happyPathAPI) CompleteObjectUpload(context.Context, string, string, string, []client.CompletedObjectUploadPart) error {
+func (a *happyPathAPI) CompleteObjectUpload(context.Context, string, string, string, []client.CompletedObjectUploadPart) (client.ObjectDraft, error) {
+	return client.ObjectDraft{ID: a.draft.ID, Name: a.draft.Name}, nil
+}
+
+func (a *happyPathAPI) FindObject(context.Context, string, string, string) (client.ObjectEntry, bool, error) {
+	return client.ObjectEntry{}, false, nil
+}
+
+func (a *happyPathAPI) PutMediaMetadata(context.Context, string, string, any) error {
 	return nil
 }
 
@@ -975,8 +985,9 @@ func (a *happyPathAPI) DeleteObject(context.Context, string, string) error {
 	return nil
 }
 
+//go:fix inline
 func ptrInt64(value int64) *int64 {
-	return &value
+	return new(value)
 }
 
 func mustPanic(t *testing.T, fn func()) {
@@ -987,4 +998,16 @@ func mustPanic(t *testing.T, fn func()) {
 		}
 	}()
 	fn()
+}
+
+func TestWaitForDownloaderStopsWhenEngineRejectsCredentials(t *testing.T) {
+	d := &lifecycleDownloader{name: "qbittorrent", checkErr: fmt.Errorf("%w: wrong password", ErrEngineRejectedCredentials)}
+	started := time.Now()
+	err := waitForDownloader(context.Background(), d)
+	if !errors.Is(err, ErrEngineRejectedCredentials) {
+		t.Fatalf("expected rejected credentials error, got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("expected the wait to stop at once, took %s", elapsed)
+	}
 }

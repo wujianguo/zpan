@@ -1,16 +1,18 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
 import { putIhostConfigSchema } from '../../../shared/schemas'
 import type { IhostConfigResponse } from '../../../shared/types'
-import { requireAuth, requireTeamRole } from '../../middleware/auth'
-import type { Env } from '../../middleware/platform'
+import { requestLanguage } from '../../middleware/error-handler'
 import {
   deleteImageHostingConfig,
   getImageHostingConfigView,
   putImageHostingConfig,
 } from '../../usecases/image-hosting/config'
-import type { ImageDomainProviderConfig, ImageHostingConfigRecord } from '../../usecases/ports'
+import { domainErrorMessage, localizeStoredError } from '../../usecases/image-hosting/domain-errors'
+import type { ErrorLanguage, ImageDomainProviderConfig, ImageHostingConfigRecord } from '../../usecases/ports'
 import { unauthorized } from '../../usecases/ports'
 import { authRoute, errorResponse, jsonBody, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 
 const ihostConfigSchema = z
   .object({
@@ -44,6 +46,7 @@ function providerDnsRecords(provider: ImageDomainProviderConfig | null) {
 function buildResponse(
   row: ImageHostingConfigRecord | null,
   provider: ImageDomainProviderConfig | null,
+  language: ErrorLanguage,
 ): IhostConfigResponse {
   if (!row) {
     return {
@@ -64,7 +67,7 @@ function buildResponse(
     customDomain: row.customDomain,
     domainVerifiedAt: row.domainVerifiedAt?.getTime() ?? null,
     domainStatus,
-    domainError: row.domainError,
+    domainError: localizeStoredError(domainErrorMessage(row.domainError), language),
     dnsInstructions: row.customDomain
       ? providerDnsRecords(provider).map((record) => ({
           recordType: record.type,
@@ -82,14 +85,13 @@ function buildResponse(
 }
 
 const getRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.IMAGE_HOSTING_CONFIG_READ] },
   {
     operationId: 'getImageHostingConfig',
     summary: 'Get image-hosting config',
     tags: ['Image Hosting'],
     method: 'get',
     path: '/',
-    middleware: [requireAuth] as const,
     responses: {
       200: jsonContent(ihostConfigSchema, 'Image-hosting config'),
       401: errorResponse('Unauthorized'),
@@ -98,14 +100,13 @@ const getRoute = authRoute(
 )
 
 const putRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.IMAGE_HOSTING_CONFIG_UPDATE], minTeamRole: 'owner' },
   {
     operationId: 'updateImageHostingConfig',
     summary: 'Update image-hosting config',
     tags: ['Image Hosting'],
     method: 'put',
     path: '/',
-    middleware: [requireAuth, requireTeamRole('owner')] as const,
     request: jsonBody(putIhostConfigSchema),
     responses: {
       200: jsonContent(ihostConfigSchema, 'Updated config'),
@@ -117,14 +118,13 @@ const putRoute = authRoute(
 )
 
 const deleteRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.IMAGE_HOSTING_CONFIG_DELETE], minTeamRole: 'owner' },
   {
     operationId: 'deleteImageHostingConfig',
     summary: 'Delete image-hosting config',
     tags: ['Image Hosting'],
     method: 'delete',
     path: '/',
-    middleware: [requireAuth, requireTeamRole('owner')] as const,
     responses: {
       204: { description: 'Deleted' },
       401: errorResponse('Unauthorized'),
@@ -132,21 +132,25 @@ const deleteRoute = authRoute(
   },
 )
 
-const app = new OpenAPIHono<Env>()
+const app = createRouter()
 
 const ihostConfig = app
   .openapi(getRoute, async (c) => {
     const orgId = c.get('orgId')
     if (!orgId) throw unauthorized()
     const result = await getImageHostingConfigView(c.get('deps'), orgId)
-    return c.json(buildResponse(result.config, result.provider), 200)
+    // The domain error is a product message, shown in the request's language.
+    c.header('Vary', 'Accept-Language', { append: true })
+    return c.json(buildResponse(result.config, result.provider, requestLanguage(c.req.raw)), 200)
   })
   .openapi(putRoute, async (c) => {
     const orgId = c.get('orgId')
     if (!orgId) throw unauthorized()
     const result = await putImageHostingConfig(c.get('deps'), orgId, c.req.valid('json'), new URL(c.req.url).hostname)
     if (!result.ok) throw result.error
-    return c.json(buildResponse(result.config, result.provider), 200)
+    // The domain error is a product message, shown in the request's language.
+    c.header('Vary', 'Accept-Language', { append: true })
+    return c.json(buildResponse(result.config, result.provider, requestLanguage(c.req.raw)), 200)
   })
   .openapi(deleteRoute, async (c) => {
     const orgId = c.get('orgId')

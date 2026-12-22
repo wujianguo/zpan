@@ -1,5 +1,7 @@
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import type { Storage } from '@shared/types'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { type S3StorageCredentials, TorrentDeletionRefusedError } from '../../usecases/ports'
 import { S3Service } from './s3.js'
 
 const mockSend = vi.fn()
@@ -11,6 +13,12 @@ vi.mock('@aws-sdk/client-s3', () => {
       this.config = config
     }
     send = mockSend
+  }
+  class MockListObjectsV2Command {
+    input: unknown
+    constructor(input: unknown) {
+      this.input = input
+    }
   }
   class MockPutObjectCommand {
     input: unknown
@@ -84,6 +92,7 @@ vi.mock('@aws-sdk/client-s3', () => {
     CopyObjectCommand: MockCopyObjectCommand,
     DeleteObjectCommand: MockDeleteObjectCommand,
     DeleteObjectsCommand: MockDeleteObjectsCommand,
+    ListObjectsV2Command: MockListObjectsV2Command,
   }
 })
 
@@ -91,8 +100,10 @@ vi.mock('@aws-sdk/s3-request-presigner', () => ({
   getSignedUrl: vi.fn().mockResolvedValue('https://signed-url.example.com'),
 }))
 
-function makeStorage(overrides: Partial<Storage> = {}): Storage {
-  const storage: Storage = {
+type TestStorage = Storage & S3StorageCredentials
+
+function makeStorage(overrides: Partial<TestStorage> = {}): TestStorage {
+  const storage: TestStorage = {
     id: 's1',
     provider: 'aws-s3',
     bucket: 'my-bucket',
@@ -405,9 +416,9 @@ describe('S3Service', () => {
     })
 
     it('rejects failed object reads', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(null, { status: 404 })))
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(null, { status: 500 })))
 
-      await expect(service.getObjectBytes(storage, 'missing.bin')).rejects.toThrow('S3 object read failed: 404')
+      await expect(service.getObjectBytes(storage, 'missing.bin')).rejects.toThrow('S3 object read failed: 500')
     })
   })
 
@@ -421,11 +432,19 @@ describe('S3Service', () => {
   })
 
   describe('copyObject', () => {
-    it('sends CopyObjectCommand with correct CopySource', async () => {
-      mockSend.mockResolvedValueOnce({ $metadata: {} })
+    it('presigns and fetches CopyObject without SDK response deserialization', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response('<CopyObjectResult><ETag>"etag"</ETag></CopyObjectResult>', { status: 200 }),
+          ),
+      )
       const dst = makeStorage({ bucket: 'dst-bucket' })
       await service.copyObject(storage, 'src.jpg', dst, 'dst.jpg')
-      expect(mockSend).toHaveBeenCalledWith(
+      expect(getSignedUrl).toHaveBeenCalledWith(
+        expect.anything(),
         expect.objectContaining({
           input: {
             CopySource: 'my-bucket/src.jpg',
@@ -433,7 +452,31 @@ describe('S3Service', () => {
             Key: 'dst.jpg',
           },
         }),
+        {
+          expiresIn: 3600,
+          unhoistableHeaders: new Set(['x-amz-copy-source']),
+        },
       )
+      expect(fetch).toHaveBeenCalledWith('https://signed-url.example.com', {
+        method: 'PUT',
+        headers: { 'x-amz-copy-source': 'my-bucket/src.jpg' },
+      })
+      expect(mockSend).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 }),
+      new Response('<Error><Code>InternalError</Code></Error>', { status: 200 }),
+    ])('rejects HTTP and embedded S3 copy errors', async (response) => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response))
+
+      await expect(service.copyObject(storage, 'src.jpg', storage, 'dst.jpg')).rejects.toThrow('S3 object copy failed')
+    })
+
+    it('rejects an empty 200 response instead of accepting a plain zero-byte PUT', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('', { status: 200 })))
+
+      await expect(service.copyObject(storage, 'src.jpg', storage, 'dst.jpg')).rejects.toThrow('missing ETag')
     })
   })
 
@@ -459,6 +502,83 @@ describe('S3Service', () => {
       mockSend.mockClear()
       await service.deleteObjects(storage, [])
       expect(mockSend).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('torrent keys', () => {
+    it('refuses to delete torrent objects outside eviction [spec: torrents/only-eviction-deletes]', async () => {
+      mockSend.mockClear()
+      mockSend.mockResolvedValue({ $metadata: {} })
+
+      await expect(service.deleteObject(storage, 'bt/abc/0')).rejects.toBeInstanceOf(TorrentDeletionRefusedError)
+      await expect(service.deleteObjects(storage, ['org/u/a.jpg', 'bt/abc/1'])).rejects.toBeInstanceOf(
+        TorrentDeletionRefusedError,
+      )
+      expect(mockSend).not.toHaveBeenCalled()
+
+      await service.evictTorrentObjects(storage, ['bt/abc/0', 'bt/abc/info'])
+      expect(mockSend).toHaveBeenCalledWith(
+        expect.objectContaining({ input: { Bucket: 'my-bucket', Key: 'bt/abc/0' } }),
+      )
+      expect(mockSend).toHaveBeenCalledWith(
+        expect.objectContaining({ input: { Bucket: 'my-bucket', Key: 'bt/abc/info' } }),
+      )
+    })
+
+    it('evicts nothing but torrent keys', async () => {
+      mockSend.mockClear()
+      await expect(service.evictTorrentObjects(storage, ['org/u/a.jpg'])).rejects.toThrow('Not a torrent key')
+      expect(mockSend).not.toHaveBeenCalled()
+    })
+
+    it('lists every key under a torrent prefix across pages', async () => {
+      const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner')
+      vi.mocked(getSignedUrl).mockClear()
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            '<ListBucketResult><Contents><Key>bt/abc/x/0</Key></Contents><Contents><Key>bt/abc/x/a&amp;b</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>t&amp;1</NextContinuationToken></ListBucketResult>',
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            '<ListBucketResult><Contents><Key>bt/abc/x/&#49;0</Key></Contents><IsTruncated>false</IsTruncated></ListBucketResult>',
+          ),
+        )
+      vi.stubGlobal('fetch', fetchMock)
+
+      await expect(service.listTorrentKeys(storage, 'bt/abc/x/')).resolves.toEqual([
+        'bt/abc/x/0',
+        'bt/abc/x/a&b',
+        'bt/abc/x/10',
+      ])
+      const inputs = vi.mocked(getSignedUrl).mock.calls.map((call) => (call[1] as unknown as { input: unknown }).input)
+      expect(inputs).toEqual([
+        { Bucket: 'my-bucket', Prefix: 'bt/abc/x/', ContinuationToken: undefined },
+        { Bucket: 'my-bucket', Prefix: 'bt/abc/x/', ContinuationToken: 't&1' },
+      ])
+    })
+
+    it('lists nothing but torrent prefixes and reports a failed listing', async () => {
+      await expect(service.listTorrentKeys(storage, 'org/')).rejects.toThrow('Not a torrent prefix')
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('denied', { status: 403 })))
+      await expect(service.listTorrentKeys(storage, 'bt/abc/')).rejects.toThrow('S3 listing failed: 403')
+    })
+
+    it('tells a missing object apart from a failed read', async () => {
+      const { S3ObjectNotFoundError } = await import('../../usecases/ports')
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(new Response('', { status: 404 }))
+          .mockResolvedValueOnce(new Response('', { status: 503 })),
+      )
+      await expect(service.getObjectBytes(storage, 'bt/abc/layout.json')).rejects.toBeInstanceOf(S3ObjectNotFoundError)
+      const failed = service.getObjectBytes(storage, 'bt/abc/layout.json')
+      await expect(failed).rejects.toThrow('S3 object read failed: 503')
+      await expect(failed).rejects.not.toBeInstanceOf(S3ObjectNotFoundError)
     })
   })
 

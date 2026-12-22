@@ -46,7 +46,7 @@ func New(cfg downloader.Config) (downloader.Downloader, error) {
 		RetainSeed:             cfg.SeedEnabled,
 		SeedDuration:           cfg.SeedDuration,
 		SeedRatio:              cfg.SeedRatio,
-		BtTrackers:             cfg.Aria2.BtTrackers,
+		Trackers:               core.TrackerSource{List: cfg.BTTrackers, URL: cfg.BTTrackerListURL},
 		Managed:                !cfg.Aria2.Configured && (cfg.Engine == "" || cfg.Engine == "auto" || cfg.Engine == "aria2"),
 		GeoIP:                  cfg.GeoIP,
 	}, nil
@@ -62,12 +62,11 @@ type Aria2 struct {
 	RetainSeed             bool
 	SeedDuration           time.Duration
 	SeedRatio              float64
-	// BtTrackers is the comma-separated --bt-tracker list. When empty, startup
-	// uses the shared downloader tracker list with a logged fallback.
-	BtTrackers string
-	Managed    bool
-	GeoIP      geoip.Resolver
-	cmd        *exec.Cmd
+	// Trackers is where the --bt-tracker list comes from.
+	Trackers core.TrackerSource
+	Managed  bool
+	GeoIP    geoip.Resolver
+	cmd      *exec.Cmd
 }
 
 // aria2 measures --seed-time in minutes. A zero seed duration means "seed
@@ -164,7 +163,7 @@ func (a *Aria2) Stop(ctx context.Context) error {
 }
 
 func (a Aria2) startArgs(rpcPort string) ([]string, error) {
-	trackers := core.BTTrackers(a.BtTrackers)
+	trackers := core.BTTrackersForAria2(a.Trackers.Trackers())
 	args := []string{
 		"--enable-rpc=true",
 		"--rpc-listen-all=false",
@@ -540,6 +539,44 @@ func aria2TaskState(status arigo.Status) downloader.TaskState {
 	}
 }
 
+// AdoptTorrent takes over a torrent the streaming engine downloaded in full
+// (ADR 0022): it is added from its .torrent file with the task folder that
+// holds its files as its dir and integrity checking on, so aria2 verifies the
+// pieces on disk instead of downloading them again, and then seeds it within
+// the configured seed limits as any task of this engine.
+func (a Aria2) AdoptTorrent(ctx context.Context, task downloader.DownloadTask, metadata []byte) (*downloader.Seed, error) {
+	taskDir := filepath.Join(a.Dir, task.ID)
+	aria, err := a.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer aria.Close()
+	status, ok, err := a.findTask(ctx, &aria, task)
+	if err != nil {
+		return nil, fmt.Errorf("find aria2 task: %w", err)
+	}
+	if !ok {
+		gid, err := aria.AddTorrent(metadata, []string{}, a.adoptOptions(task, taskDir))
+		if err != nil {
+			return nil, fmt.Errorf("add torrent to aria2: %w", err)
+		}
+		if status, err = tellAria2Status(aria, gid.GID); err != nil {
+			return nil, fmt.Errorf("aria2 did not list the adopted torrent: %w", err)
+		}
+	}
+	return a.seedFromStatus(status, taskDir), nil
+}
+
+func (a Aria2) adoptOptions(task downloader.DownloadTask, taskDir string) *arigo.Options {
+	return &arigo.Options{
+		GID:            aria2TaskGID(task.ID),
+		Dir:            taskDir,
+		CheckIntegrity: true,
+		SeedTime:       aria2SeedTimeMinutes(a.SeedDuration),
+		SeedRatio:      float32(a.SeedRatio),
+	}
+}
+
 func addAria2Task(ctx context.Context, aria *arigo.Client, task downloader.DownloadTask, options *arigo.Options) (arigo.GID, error) {
 	if task.SourceType() != "torrent_url" {
 		return aria.AddURI(arigo.URIs(task.SourceURI()), options)
@@ -560,7 +597,24 @@ func addAria2Task(ctx context.Context, aria *arigo.Client, task downloader.Downl
 	if err != nil {
 		return arigo.GID{}, err
 	}
+	// aria2 saves the metadata it fetches for a magnet, not a .torrent it was given.
+	_ = core.SaveMetadata(options.Dir, data)
 	return aria.AddTorrent(data, []string{}, options)
+}
+
+// TorrentMetadata reads the task's .torrent file from its download folder:
+// aria2 saves a magnet's metadata there as <infoHash>.torrent once it has it
+// (bt-save-metadata), and a torrent_url's file is kept there when the task is
+// added. Other sources have no metadata to hand over.
+func (a Aria2) TorrentMetadata(_ context.Context, task downloader.DownloadTask) ([]byte, error) {
+	taskDir := filepath.Join(a.Dir, task.ID)
+	switch task.SourceType() {
+	case "magnet":
+		return core.ReadMetadata(taskDir, aria2TaskInfoHash(task))
+	case "torrent_url":
+		return core.ReadMetadata(taskDir, "")
+	}
+	return nil, fmt.Errorf("aria2 keeps no torrent metadata for %s tasks", task.SourceType())
 }
 
 func (a Aria2) waitResult(ctx context.Context, aria **arigo.Client, task downloader.DownloadTask, taskDir string, gid string, progress downloader.ProgressReporter) (downloader.Result, error) {

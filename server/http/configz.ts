@@ -1,13 +1,14 @@
-import { OpenAPIHono } from '@hono/zod-openapi'
 import { siteConfigSchema } from '@shared/schemas'
 import { currentCacheEvents } from '../cache/context'
-import type { Env } from '../middleware/platform'
+import { backgroundJobsEnabled } from '../platform/interface'
 import { siteConfigCacheControl } from '../usecases/site/config-cache'
 import { getSiteConfig } from '../usecases/site/configz'
 import { authRoute, jsonContent } from './openapi'
+import { createRouter } from './router'
+import { siteConfigSavedAt } from './site-config-saved'
 
 const getRoute = authRoute(
-  { access: 'public' },
+  { public: true },
   {
     operationId: 'getSiteConfig',
     summary: 'Get public site configuration',
@@ -28,8 +29,23 @@ async function responseEtag(body: string): Promise<string> {
   return `"${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')}"`
 }
 
-export const configz = new OpenAPIHono<Env>().openapi(getRoute, async (c) => {
-  const config = await getSiteConfig(c.get('deps'), c.req.url)
+export const configz = createRouter().openapi(getRoute, async (c) => {
+  const storedConfig = await getSiteConfig(c.get('deps'), c.req.url, {
+    notBefore: siteConfigSavedAt(c.req.header('Cookie')),
+  })
+  const previewOrigin = c.get('platform').getEnv('ZPAN_PREVIEW') === 'true' ? new URL(c.req.url).origin : undefined
+  const config = {
+    ...storedConfig,
+    site: { ...storedConfig.site, ...(previewOrigin ? { publicUrl: previewOrigin } : {}) },
+    services: {
+      ...storedConfig.services,
+      webdav: {
+        ...storedConfig.services.webdav,
+        ...(previewOrigin ? { url: `${previewOrigin}/dav/` } : {}),
+      },
+      archive: { enabled: backgroundJobsEnabled(c.get('platform')) },
+    },
+  }
   const body = JSON.stringify(config)
   const etag = await responseEtag(body)
   const cacheControl = siteConfigCacheControl(c.get('deps'))

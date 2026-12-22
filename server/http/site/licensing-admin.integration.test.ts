@@ -2,7 +2,7 @@ import { generateKeys, sign } from 'paseto-ts/v4'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createInstanceRepo } from '../../adapters/repos/instance.js'
 import { createLicenseBindingRepo } from '../../adapters/repos/license-binding.js'
-import { PUBLIC_KEYS } from '../../domain/license-keys.js'
+import { trustTestLicenseKey, untrustTestLicenseKey } from '../../test/license-keys'
 import { adminHeaders, authedHeaders, createTestApp } from '../../test/setup.js'
 
 function makeCloudResponse(body: unknown, status = 200): Response {
@@ -16,7 +16,6 @@ function makeCloudResponse(body: unknown, status = 200): Response {
 }
 
 const { secretKey: TEST_SECRET, publicKey: TEST_PUBLIC } = generateKeys('public')
-const originalKeys: string[] = []
 
 function nowSec(): number {
   return Math.floor(Date.now() / 1000)
@@ -97,15 +96,12 @@ describe('Licensing Admin API — auth guards', () => {
 describe('POST /api/site/licensing/pairings', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn())
-    originalKeys.push(...PUBLIC_KEYS)
-    PUBLIC_KEYS.length = 0
-    PUBLIC_KEYS.push(TEST_PUBLIC)
+    trustTestLicenseKey(TEST_PUBLIC)
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
-    PUBLIC_KEYS.length = 0
-    for (const key of originalKeys.splice(0)) PUBLIC_KEYS.push(key)
+    untrustTestLicenseKey(TEST_PUBLIC)
   })
 
   it('calls cloud and returns pairing info [spec: licensing-admin/pair-initiate]', async () => {
@@ -132,20 +128,35 @@ describe('POST /api/site/licensing/pairings', () => {
     const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit]
     expect(JSON.parse(String(init.body)).instance.url).toBe('http://localhost')
   })
+
+  it('pairs the current Preview origin with staging Cloud despite a shared stored site URL', async () => {
+    const cloudOrigin = 'https://staging-zpan-cloud.saltbo.workers.dev'
+    const { app, deps } = await createTestApp({ ZPAN_PREVIEW: 'true', ZPAN_CLOUD_URL: cloudOrigin })
+    const headers = await adminHeaders(app)
+    await deps.systemOptions.set('site_public_origin', 'https://old-staging.example.com')
+    vi.mocked(fetch).mockResolvedValueOnce(
+      makeCloudResponse({ code: 'PREVIEW', pairingUrl: `${cloudOrigin}/pair`, expiresAt: '2026-12-01T00:00:00Z' }),
+    )
+    const response = await app.request('https://branch.example.com/api/site/licensing/pairings', {
+      method: 'POST',
+      headers,
+    })
+    expect(response.status).toBe(200)
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit]
+    expect(new URL(url).origin).toBe(cloudOrigin)
+    expect(JSON.parse(String(init.body)).instance.url).toBe('https://branch.example.com')
+  })
 })
 
 describe('GET /api/site/licensing/pairings/:code', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn())
-    originalKeys.push(...PUBLIC_KEYS)
-    PUBLIC_KEYS.length = 0
-    PUBLIC_KEYS.push(TEST_PUBLIC)
+    trustTestLicenseKey(TEST_PUBLIC)
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
-    PUBLIC_KEYS.length = 0
-    for (const key of originalKeys.splice(0)) PUBLIC_KEYS.push(key)
+    untrustTestLicenseKey(TEST_PUBLIC)
   })
 
   it('returns pending status when cloud returns pending [spec: licensing-admin/poll-pending]', async () => {
@@ -329,15 +340,12 @@ describe('GET /api/site/licensing/pairings/:code', () => {
 describe('POST /api/site/licensing/refresh-runs', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn())
-    originalKeys.push(...PUBLIC_KEYS)
-    PUBLIC_KEYS.length = 0
-    PUBLIC_KEYS.push(TEST_PUBLIC)
+    trustTestLicenseKey(TEST_PUBLIC)
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
-    PUBLIC_KEYS.length = 0
-    for (const key of originalKeys.splice(0)) PUBLIC_KEYS.push(key)
+    untrustTestLicenseKey(TEST_PUBLIC)
   })
 
   it('returns success when binding exists and cloud responds OK [spec: licensing-admin/refresh]', async () => {
@@ -415,18 +423,16 @@ describe('DELETE /api/site/licensing/binding', () => {
     const res = await app.request('/api/site/licensing/binding', { method: 'DELETE', headers })
 
     // The cloud unbind failed — surface it as an error, do not report success.
+    // Cloud's own text stays in the server log, out of the response body.
     expect(res.status).toBe(502)
-    await expect(res.json()).resolves.toMatchObject({
+    const body = await res.json()
+    expect(body).toMatchObject({
       error: {
         message: 'License unbound locally, but cloud unbind failed',
-        details: [
-          {
-            reason: 'CLOUD_UNBIND_FAILED',
-            metadata: { cloudUnbindError: expect.stringContaining('Cloud unbind failed: 401') },
-          },
-        ],
+        details: [{ reason: 'CLOUD_UNBIND_FAILED' }],
       },
     })
+    expect(JSON.stringify(body)).not.toContain('Cloud unbind failed: 401')
 
     // ...but the local binding is still gone (best-effort cloud cleanup).
     const state = await createLicenseBindingRepo(db).loadLicenseState()

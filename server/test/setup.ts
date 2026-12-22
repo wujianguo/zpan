@@ -11,6 +11,11 @@ import * as schema from '../db/schema'
 import type { Platform } from '../platform/interface'
 import { resetSitePublicOriginCache } from '../usecases/site/public-origin'
 
+const testPasswordProvider = {
+  hash: async (password: string) => `test:${password}`,
+  verify: async ({ hash, password }: { hash: string; password: string }) => hash === `test:${password}`,
+}
+
 const AUTH_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS user (
     id TEXT PRIMARY KEY,
@@ -58,6 +63,7 @@ const AUTH_SCHEMA_SQL = `
     updated_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer))
   );
   CREATE INDEX IF NOT EXISTS account_userId_idx ON account(user_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS account_providerId_accountId_unique ON account(provider_id, account_id);
   CREATE TABLE IF NOT EXISTS verification (
     id TEXT PRIMARY KEY,
     identifier TEXT NOT NULL,
@@ -104,6 +110,7 @@ const AUTH_SCHEMA_SQL = `
     user_id TEXT,
     client_id TEXT,
     scope TEXT,
+    resource TEXT,
     status TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     last_polled_at INTEGER,
@@ -114,15 +121,26 @@ const AUTH_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS deviceCode_device_code_idx ON deviceCode(device_code);
   CREATE INDEX IF NOT EXISTS deviceCode_user_code_idx ON deviceCode(user_code);
   CREATE INDEX IF NOT EXISTS deviceCode_status_idx ON deviceCode(status);
+  CREATE TABLE IF NOT EXISTS jwks (
+    id TEXT PRIMARY KEY,
+    public_key TEXT NOT NULL,
+    private_key TEXT NOT NULL,
+    alg TEXT,
+    crv TEXT,
+    created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
+    expires_at INTEGER
+  );
   CREATE TABLE IF NOT EXISTS oauthClient (
     id TEXT PRIMARY KEY,
     client_id TEXT NOT NULL UNIQUE,
     client_secret TEXT,
+    client_discovery_id TEXT,
     disabled INTEGER DEFAULT 0,
     skip_consent INTEGER,
     enable_end_session INTEGER,
     subject_type TEXT,
     scopes TEXT,
+    client_credentials_scopes TEXT,
     user_id TEXT REFERENCES user(id) ON DELETE CASCADE,
     created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
     updated_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
@@ -137,17 +155,57 @@ const AUTH_SCHEMA_SQL = `
     software_statement TEXT,
     redirect_uris TEXT NOT NULL,
     post_logout_redirect_uris TEXT,
+    backchannel_logout_uri TEXT,
+    backchannel_logout_session_required INTEGER,
     token_endpoint_auth_method TEXT,
+    application_type TEXT,
+    jwks TEXT,
+    jwks_uri TEXT,
     grant_types TEXT,
     response_types TEXT,
     public INTEGER,
     type TEXT,
     require_pkce INTEGER,
+    dpop_bound_access_tokens INTEGER DEFAULT 0,
     reference_id TEXT,
     metadata TEXT
   );
   CREATE INDEX IF NOT EXISTS oauthClient_client_id_idx ON oauthClient(client_id);
   CREATE INDEX IF NOT EXISTS oauthClient_user_id_idx ON oauthClient(user_id);
+  CREATE TABLE IF NOT EXISTS oauthClientRegistration (
+    client_id TEXT PRIMARY KEY REFERENCES oauthClient(client_id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
+    updated_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer))
+  );
+  CREATE INDEX IF NOT EXISTS oauthClientRegistration_token_hash_idx ON oauthClientRegistration(token_hash);
+  CREATE TABLE IF NOT EXISTS oauthResource (
+    id TEXT PRIMARY KEY,
+    identifier TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    access_token_ttl INTEGER,
+    refresh_token_ttl INTEGER,
+    signing_algorithm TEXT,
+    signing_key_id TEXT,
+    allowed_scopes TEXT,
+    custom_claims TEXT,
+    dpop_bound_access_tokens_required INTEGER DEFAULT 0,
+    disabled INTEGER DEFAULT 0,
+    policy_version INTEGER DEFAULT 1,
+    metadata TEXT,
+    created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
+    updated_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer))
+  );
+  CREATE INDEX IF NOT EXISTS oauthResource_identifier_idx ON oauthResource(identifier);
+  CREATE TABLE IF NOT EXISTS oauthClientResource (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES oauthClient(client_id) ON DELETE CASCADE,
+    resource_id TEXT NOT NULL REFERENCES oauthResource(identifier) ON DELETE CASCADE,
+    metadata TEXT,
+    created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer))
+  );
+  CREATE INDEX IF NOT EXISTS oauthClientResource_client_id_idx ON oauthClientResource(client_id);
+  CREATE INDEX IF NOT EXISTS oauthClientResource_resource_id_idx ON oauthClientResource(resource_id);
   CREATE TABLE IF NOT EXISTS oauthRefreshToken (
     id TEXT PRIMARY KEY,
     token TEXT NOT NULL UNIQUE,
@@ -155,10 +213,18 @@ const AUTH_SCHEMA_SQL = `
     session_id TEXT REFERENCES session(id) ON DELETE SET NULL,
     user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
     reference_id TEXT,
+    authorization_code_id TEXT,
+    resources TEXT,
+    requested_user_info_claims TEXT,
+    authorization_details TEXT,
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
     revoked INTEGER,
+    rotated_at INTEGER,
+    rotation_replay_response TEXT,
+    rotation_replay_expires_at INTEGER,
     auth_time INTEGER,
+    confirmation TEXT,
     scopes TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS oauthRefreshToken_client_id_idx ON oauthRefreshToken(client_id);
@@ -172,9 +238,15 @@ const AUTH_SCHEMA_SQL = `
     session_id TEXT REFERENCES session(id) ON DELETE SET NULL,
     user_id TEXT REFERENCES user(id) ON DELETE CASCADE,
     reference_id TEXT,
+    authorization_code_id TEXT,
+    resources TEXT,
+    requested_user_info_claims TEXT,
+    authorization_details TEXT,
     refresh_id TEXT REFERENCES oauthRefreshToken(id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
+    revoked INTEGER,
+    confirmation TEXT,
     scopes TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS oauthAccessToken_client_id_idx ON oauthAccessToken(client_id);
@@ -187,6 +259,9 @@ const AUTH_SCHEMA_SQL = `
     client_id TEXT NOT NULL REFERENCES oauthClient(client_id) ON DELETE CASCADE,
     user_id TEXT REFERENCES user(id) ON DELETE CASCADE,
     reference_id TEXT,
+    resources TEXT,
+    requested_user_info_claims TEXT,
+    authorization_details TEXT,
     scopes TEXT NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer)),
     last_used_at INTEGER,
@@ -194,6 +269,27 @@ const AUTH_SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS oauthConsent_client_id_idx ON oauthConsent(client_id);
   CREATE INDEX IF NOT EXISTS oauthConsent_user_id_idx ON oauthConsent(user_id);
+  CREATE TABLE IF NOT EXISTS oauthClientAssertion (
+    id TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS oauthPushedAuthorizationRequest (
+    id TEXT PRIMARY KEY,
+    request_uri TEXT NOT NULL UNIQUE,
+    client_id TEXT NOT NULL REFERENCES oauthClient(client_id) ON DELETE CASCADE,
+    parameters TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer))
+  );
+  CREATE INDEX IF NOT EXISTS oauthPushedAuthorizationRequest_client_id_idx ON oauthPushedAuthorizationRequest(client_id);
+  CREATE INDEX IF NOT EXISTS oauthPushedAuthorizationRequest_expires_at_idx ON oauthPushedAuthorizationRequest(expires_at);
+  CREATE TABLE IF NOT EXISTS oauthJwtRevocation (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (cast(unixepoch('subsecond') * 1000 as integer))
+  );
+  CREATE INDEX IF NOT EXISTS oauthJwtRevocation_expires_at_idx ON oauthJwtRevocation(expires_at);
   CREATE TABLE IF NOT EXISTS downloader_bootstrap_credentials (
     id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
@@ -225,14 +321,109 @@ const APP_SCHEMA_SQL = `
     status TEXT NOT NULL DEFAULT 'draft',
     trashed_at INTEGER,
     purged_at INTEGER,
+    created_by_actor_type TEXT,
+    created_by_actor_ref TEXT,
+    created_by_actor_issuer TEXT,
+    created_by_task_id TEXT,
+    metadata TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS matters_media_kind_idx
+    ON matters(org_id, metadata ->> '$.media.kind', created_at DESC, id DESC)
+    WHERE status = 'active' AND trashed_at IS NULL AND purged_at IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS matters_active_name_uniq
     ON matters(org_id, parent, LOWER(name))
     WHERE status = 'active' AND trashed_at IS NULL;
   CREATE INDEX IF NOT EXISTS matters_list_page_idx
     ON matters(org_id, parent, status, trashed_at, purged_at, dirtype DESC, created_at, id);
+  CREATE INDEX IF NOT EXISTS matters_storage_object_idx ON matters(storage_id, object);
+  CREATE TABLE IF NOT EXISTS torrents (
+    id TEXT PRIMARY KEY,
+    info_hash TEXT NOT NULL UNIQUE,
+    storage_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    total_size INTEGER NOT NULL,
+    file_count INTEGER NOT NULL,
+    private INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    verified TEXT,
+    source_task_id TEXT,
+    source_downloader_id TEXT,
+    last_accessed_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS torrents_status_accessed_idx ON torrents(status, last_accessed_at);
+  CREATE TABLE IF NOT EXISTS torrent_files (
+    id TEXT PRIMARY KEY,
+    torrent_id TEXT NOT NULL REFERENCES torrents(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    file_idx INTEGER,
+    path TEXT,
+    layout_path TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    mime TEXT NOT NULL DEFAULT '',
+    storage_id TEXT NOT NULL,
+    object_key TEXT,
+    media TEXT,
+    uploaded_at INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_files_torrent_idx_uniq ON torrent_files(torrent_id, file_idx);
+  CREATE INDEX IF NOT EXISTS torrent_files_torrent_layout_idx ON torrent_files(torrent_id, layout_path);
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_files_storage_object_uniq ON torrent_files(storage_id, object_key);
+  CREATE TABLE IF NOT EXISTS workspace_torrents (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE,
+    torrent_id TEXT REFERENCES torrents(id) ON DELETE CASCADE,
+    info_hash TEXT,
+    source TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    display_name TEXT,
+    task_id TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    created_by_actor_type TEXT NOT NULL,
+    created_by_actor_ref TEXT NOT NULL,
+    created_by_actor_issuer TEXT,
+    last_played_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS workspace_torrents_org_torrent_uniq ON workspace_torrents(org_id, torrent_id);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_org_created_idx ON workspace_torrents(org_id, created_at, id);
+  CREATE UNIQUE INDEX IF NOT EXISTS workspace_torrents_org_hash_uniq ON workspace_torrents(org_id, info_hash);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_torrent_idx ON workspace_torrents(torrent_id);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_task_idx ON workspace_torrents(task_id);
+  CREATE INDEX IF NOT EXISTS workspace_torrents_source_played_idx ON workspace_torrents(source, last_played_at);
+  CREATE TABLE IF NOT EXISTS stremthru_links (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    org_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE,
+    torrent_file_id TEXT NOT NULL REFERENCES torrent_files(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS stremthru_links_user_org_file_uniq ON stremthru_links(user_id, org_id, torrent_file_id);
+  CREATE INDEX IF NOT EXISTS stremthru_links_expires_idx ON stremthru_links(expires_at);
+  CREATE TABLE IF NOT EXISTS torrent_stream_chunks (
+    id TEXT PRIMARY KEY,
+    torrent_id TEXT NOT NULL REFERENCES torrents(id) ON DELETE CASCADE,
+    first_piece INTEGER NOT NULL,
+    piece_count INTEGER NOT NULL,
+    object_key TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_stream_chunks_torrent_first_uniq ON torrent_stream_chunks(torrent_id, first_piece);
+  CREATE TABLE IF NOT EXISTS torrent_stream_wants (
+    id TEXT PRIMARY KEY,
+    torrent_id TEXT NOT NULL REFERENCES torrents(id) ON DELETE CASCADE,
+    piece INTEGER NOT NULL,
+    wanted_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS torrent_stream_wants_torrent_piece_uniq ON torrent_stream_wants(torrent_id, piece);
   CREATE TABLE IF NOT EXISTS webdav_dead_properties (
     id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL,
@@ -335,11 +526,27 @@ const APP_SCHEMA_SQL = `
     ON org_quota_entitlements(org_id, resource_type, status);
   CREATE INDEX IF NOT EXISTS org_quota_entitlements_org_type_idx
     ON org_quota_entitlements(org_id, resource_type, entitlement_type, status);
-  CREATE UNIQUE INDEX IF NOT EXISTS org_quota_entitlements_active_plan_uniq
-    ON org_quota_entitlements(org_id, resource_type, entitlement_type)
-    WHERE status = 'active' AND entitlement_type = 'plan' AND source <> 'free_plan';
   CREATE UNIQUE INDEX IF NOT EXISTS org_quota_entitlements_source_resource_uniq
     ON org_quota_entitlements(source, source_id, resource_type);
+  CREATE TABLE IF NOT EXISTS x402_capacity_purchase_intents (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    cloud_order_id TEXT,
+    cloud_attempt_id TEXT,
+    status TEXT NOT NULL DEFAULT 'created',
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS x402_capacity_purchase_intents_org_request_uniq
+    ON x402_capacity_purchase_intents(org_id, resource_id, request_hash);
+  CREATE UNIQUE INDEX IF NOT EXISTS x402_capacity_purchase_intents_org_idempotency_uniq
+    ON x402_capacity_purchase_intents(org_id, idempotency_key);
+  CREATE INDEX IF NOT EXISTS x402_capacity_purchase_intents_attempt_idx
+    ON x402_capacity_purchase_intents(cloud_attempt_id);
   CREATE TABLE IF NOT EXISTS webhook_events (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
@@ -396,6 +603,7 @@ const APP_SCHEMA_SQL = `
   CREATE UNIQUE INDEX IF NOT EXISTS team_invite_links_token_unique ON team_invite_links(token);
 	  CREATE TABLE IF NOT EXISTS audit_events (
 		    id TEXT PRIMARY KEY,
+		    event_key TEXT UNIQUE,
 		    org_id TEXT NOT NULL,
 		    user_id TEXT,
 		    action TEXT NOT NULL,
@@ -405,7 +613,8 @@ const APP_SCHEMA_SQL = `
 		    metadata TEXT,
 		    created_at INTEGER NOT NULL,
 		    actor_type TEXT,
-		    actor_ref TEXT
+		    actor_ref TEXT,
+		    actor_issuer TEXT
 		  );
 	  CREATE INDEX IF NOT EXISTS audit_events_org_created_idx ON audit_events(org_id, created_at);
 	  CREATE INDEX IF NOT EXISTS audit_events_user_created_idx ON audit_events(user_id, created_at);
@@ -553,6 +762,26 @@ const APP_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS background_jobs_org_created_idx ON background_jobs(org_id, created_at);
   CREATE INDEX IF NOT EXISTS background_jobs_org_status_idx ON background_jobs(org_id, status);
   CREATE INDEX IF NOT EXISTS background_jobs_org_type_idx ON background_jobs(org_id, type);
+  CREATE UNIQUE INDEX IF NOT EXISTS background_jobs_active_media_library_scan_uniq
+    ON background_jobs(metadata ->> '$.libraryId')
+    WHERE type = 'media_library_scan' AND status IN ('queued', 'running');
+  CREATE TABLE IF NOT EXISTS media_libraries (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organization(id) ON DELETE CASCADE,
+    folder_id TEXT NOT NULL,
+    fingerprint TEXT,
+    last_scanned_at INTEGER,
+    index_digest TEXT,
+    index_version TEXT,
+    created_by_user_id TEXT NOT NULL,
+    created_by_actor_type TEXT NOT NULL,
+    created_by_actor_ref TEXT,
+    created_by_actor_issuer TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS media_libraries_org_folder_uniq ON media_libraries(org_id, folder_id);
+  CREATE INDEX IF NOT EXISTS media_libraries_org_page_idx ON media_libraries(org_id, created_at, id);
   CREATE TABLE IF NOT EXISTS downloaders (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -587,6 +816,9 @@ const APP_SCHEMA_SQL = `
     id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL,
     created_by_user_id TEXT NOT NULL,
+    requested_by_actor_type TEXT,
+    requested_by_actor_ref TEXT,
+    requested_by_actor_issuer TEXT,
     source_type TEXT NOT NULL,
     source_uri TEXT NOT NULL,
     display_name TEXT,
@@ -617,8 +849,13 @@ const APP_SCHEMA_SQL = `
     assigned_at INTEGER,
     started_at INTEGER,
     finished_at INTEGER,
-    deleted_at INTEGER
+    deleted_at INTEGER,
+    info_hash TEXT,
+    torrent_id TEXT,
+    torrent_role TEXT,
+    list_only INTEGER NOT NULL DEFAULT 0
   );
+  CREATE INDEX IF NOT EXISTS download_tasks_torrent_idx ON download_tasks(torrent_id, status);
   CREATE INDEX IF NOT EXISTS download_tasks_org_created_idx ON download_tasks(org_id, created_at);
   CREATE INDEX IF NOT EXISTS download_tasks_org_status_idx ON download_tasks(org_id, status);
   CREATE INDEX IF NOT EXISTS download_tasks_org_category_idx ON download_tasks(org_id, category);
@@ -764,7 +1001,17 @@ export async function createTestApp(
     getEnv: (key: string) => envOverrides[key] ?? (key === 'BETTER_AUTH_SECRET' ? 'test-secret' : undefined),
     getBinding: <T = unknown>(key: string) => bindingOverrides[key] as T | undefined,
   }
-  const auth = await createAuth(platform, 'test-secret', 'http://localhost:3000', undefined, backgroundTaskHandler)
+  // Auth integration tests exercise the HTTP/database contract. The production
+  // scrypt implementation has its own focused tests and would otherwise add a
+  // deliberately expensive hash to every signup performed by this shared fixture.
+  const auth = await createAuth(
+    platform,
+    'test-secret',
+    'http://localhost:3000',
+    undefined,
+    backgroundTaskHandler,
+    testPasswordProvider,
+  )
   const deps = createDeps(platform)
   const app = createApp(platform, auth, deps)
 
@@ -799,7 +1046,24 @@ export async function authedHeaders(
   return { Cookie: cookies.join('; '), Origin: 'http://localhost:3000' }
 }
 
-const { secretKey: TEST_LICENSE_SECRET, publicKey: TEST_LICENSE_PUBLIC } = generateKeys('public')
+// One throwaway signing key per issuer, trusted through the test-only key hook
+// with that issuer and exact host matching.
+const testLicenseSecrets = new Map<string, string>()
+
+async function testLicenseSecretFor(issuer: string): Promise<string> {
+  const existing = testLicenseSecrets.get(issuer)
+  if (existing) return existing
+  const { secretKey, publicKey } = generateKeys('public')
+  const { trustLicenseKeyForTesting } = await import('../domain/license-keys.js')
+  trustLicenseKeyForTesting({
+    name: 'test',
+    publicKey,
+    issuer: { kind: 'exact', origin: issuer },
+    hosts: { kind: 'exact' },
+  })
+  testLicenseSecrets.set(issuer, secretKey)
+  return secretKey
+}
 
 function nowSec(): number {
   return Math.floor(Date.now() / 1000)
@@ -815,27 +1079,29 @@ export async function seedProLicense(db: Awaited<ReturnType<typeof createTestApp
 /**
  * Insert a Business license binding row so commercial feature gates resolve as enabled.
  */
-export async function seedBusinessLicense(db: Awaited<ReturnType<typeof createTestApp>>['db']) {
-  return seedLicense(db, { edition: 'business' })
+export async function seedBusinessLicense(
+  db: Awaited<ReturnType<typeof createTestApp>>['db'],
+  issuer = ZPAN_CLOUD_URL_DEFAULT,
+) {
+  return seedLicense(db, { edition: 'business', issuer })
 }
 
 async function seedLicense(
   db: Awaited<ReturnType<typeof createTestApp>>['db'],
   input: {
     edition: LicenseEdition
+    issuer?: string
   },
 ) {
-  const { PUBLIC_KEYS } = await import('../domain/license-keys.js')
-  if (!PUBLIC_KEYS.includes(TEST_LICENSE_PUBLIC)) {
-    PUBLIC_KEYS.unshift(TEST_LICENSE_PUBLIC)
-  }
+  const issuer = input.issuer ?? ZPAN_CLOUD_URL_DEFAULT
+  const secretKey = await testLicenseSecretFor(issuer)
 
   const { createLicenseBindingRepo } = await import('../adapters/repos/license-binding.js')
   const issuedAt = nowSec()
   const expiresAt = issuedAt + 3600
-  const cachedCert = sign(TEST_LICENSE_SECRET, {
+  const cachedCert = sign(secretKey, {
     type: 'zpan.license',
-    issuer: ZPAN_CLOUD_URL_DEFAULT,
+    issuer,
     subject: 'test-binding',
     accountId: 'test-account',
     instanceId: 'test-instance',

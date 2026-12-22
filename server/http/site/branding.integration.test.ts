@@ -411,3 +411,273 @@ describe('DELETE /api/site/settings/branding/:field', () => {
     expect(res.status).toBe(400)
   })
 })
+
+describe('PUT /api/site/settings/branding rejection field [spec: branding/rejection-field]', () => {
+  const colors = {
+    theme_primary_color: '#2563eb',
+    theme_primary_foreground: '#ffffff',
+    theme_canvas_color: '#f8fafc',
+    theme_sidebar_accent_color: '#dbeafe',
+    theme_ring_color: '#0f172a',
+  }
+  const cases: { name: string; status: number; field: string; message?: string; fill: (form: FormData) => void }[] = [
+    {
+      name: 'an invalid theme_mode',
+      status: 422,
+      field: 'theme_mode',
+      message: 'Choose a preset or a custom theme',
+      fill: (f) => f.set('theme_mode', 'dark'),
+    },
+    {
+      name: 'an invalid theme_preset',
+      status: 422,
+      field: 'theme_preset',
+      message: 'Choose one of the theme presets',
+      fill: (f) => f.set('theme_preset', 'nope'),
+    },
+    {
+      name: 'an invalid custom color',
+      status: 422,
+      field: 'theme_canvas_color',
+      message: 'Enter a hex color, such as #1a73e8',
+      fill: (f) => {
+        f.set('theme_mode', 'custom')
+        for (const [k, v] of Object.entries(colors)) f.set(k, v)
+        f.set('theme_canvas_color', 'blue')
+      },
+    },
+    {
+      name: 'a custom theme missing a color',
+      status: 422,
+      field: 'theme_ring_color',
+      message: 'Enter a color for the custom theme',
+      fill: (f) => {
+        f.set('theme_mode', 'custom')
+        for (const [k, v] of Object.entries(colors)) if (k !== 'theme_ring_color') f.set(k, v)
+      },
+    },
+    {
+      name: 'a wordmark over 24 chars',
+      status: 422,
+      field: 'wordmark_text',
+      message: 'Keep the wordmark to 24 characters or fewer',
+      fill: (f) => f.set('wordmark_text', 'x'.repeat(25)),
+    },
+    {
+      name: 'a logo of the wrong type',
+      status: 400,
+      field: 'logo',
+      fill: (f) => f.set('logo', new File(['data'], 'a.exe', { type: 'application/octet-stream' })),
+    },
+    {
+      name: 'a logo that is too large',
+      status: 413,
+      field: 'logo',
+      fill: (f) => f.set('logo', new File([new Uint8Array(256 * 1024 + 1)], 'big.png', { type: 'image/png' })),
+    },
+    {
+      name: 'a favicon of the wrong type',
+      status: 400,
+      field: 'favicon',
+      fill: (f) => f.set('favicon', new File(['data'], 'a.jpg', { type: 'image/jpeg' })),
+    },
+    {
+      name: 'a favicon that is too large',
+      status: 413,
+      field: 'favicon',
+      fill: (f) => f.set('favicon', new File([new Uint8Array(64 * 1024 + 1)], 'big.png', { type: 'image/png' })),
+    },
+  ]
+
+  for (const c of cases) {
+    it(`names ${c.field} for ${c.name}`, async () => {
+      const { app, db } = await createTestApp()
+      const headers = await adminHeaders(app)
+      await seedProLicense(db)
+
+      const form = new FormData()
+      c.fill(form)
+      const res = await app.request('/api/site/settings/branding', { method: 'PUT', headers, body: form })
+      expect(res.status).toBe(c.status)
+      const body = (await res.json()) as {
+        error: { message: string; details: { metadata?: { field?: string } }[] }
+      }
+      expect(body.error.details[0]?.metadata?.field).toBe(c.field)
+      if (c.message) expect(body.error.message).toBe(c.message)
+    })
+  }
+
+  it('words a theme rejection in the request language without the field name [spec: form-errors/branding]', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await seedProLicense(db)
+
+    const form = new FormData()
+    form.set('theme_canvas_color', 'blue')
+    const res = await app.request('/api/site/settings/branding', {
+      method: 'PUT',
+      headers: { ...headers, 'Accept-Language': 'zh-CN' },
+      body: form,
+    })
+    expect(res.status).toBe(422)
+    const body = (await res.json()) as { error: { message: string } }
+    expect(body.error.message).toBe('请输入十六进制颜色，例如 #1a73e8')
+  })
+})
+
+// ─── Style options ───────────────────────────────────────────────────────────
+
+describe('branding style options', () => {
+  async function putBranding(
+    app: Awaited<ReturnType<typeof createTestApp>>['app'],
+    headers: HeadersInit,
+    form: FormData,
+  ) {
+    return app.request('/api/site/settings/branding', { method: 'PUT', headers, body: form })
+  }
+
+  it('serves the default level of every option when none is stored [spec: branding/style-default]', async () => {
+    const { app } = await createTestApp()
+    const { theme } = await getPublicBranding(app)
+    expect(theme.style).toEqual({
+      radius: 'default',
+      button: 'default',
+      depth: 'default',
+      signin_background: 'plain',
+      wordmark: 'solid',
+    })
+    expect(theme.configured).toBe(false)
+  })
+
+  it('falls back to the default level for a stored level it no longer knows', async () => {
+    const { app, db } = await createTestApp()
+    await seedBrandingOption(db, 'branding_theme_radius', 'huge')
+    await seedBrandingOption(db, 'branding_theme_depth', 'raised')
+    expect((await getPublicBranding(app)).theme.style).toEqual({
+      radius: 'default',
+      button: 'default',
+      depth: 'raised',
+      signin_background: 'plain',
+      wordmark: 'solid',
+    })
+  })
+
+  it('saves and serves style levels without touching the colors [spec: branding/save-style]', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await seedProLicense(db)
+
+    const form = new FormData()
+    form.set('theme_radius', 'rounded')
+    form.set('theme_button', 'pill')
+    form.set('theme_depth', 'flat')
+    const res = await putBranding(app, headers, form)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as BrandingConfig
+    expect(body.theme.style).toEqual({
+      radius: 'rounded',
+      button: 'pill',
+      depth: 'flat',
+      signin_background: 'plain',
+      wordmark: 'solid',
+    })
+    expect(body.theme.configured).toBe(false)
+
+    const { theme } = await getPublicBranding(app)
+    expect(theme.style).toEqual({
+      radius: 'rounded',
+      button: 'pill',
+      depth: 'flat',
+      signin_background: 'plain',
+      wordmark: 'solid',
+    })
+    expect(theme).toMatchObject({ mode: 'preset', preset: 'default', custom: null, configured: false })
+  })
+
+  it('saves and serves the sign-in background and wordmark levels [spec: branding/save-style]', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await seedProLicense(db)
+
+    const form = new FormData()
+    form.set('theme_signin_background', 'spotlight')
+    form.set('theme_wordmark', 'gradient')
+    const res = await putBranding(app, headers, form)
+    expect(res.status).toBe(200)
+
+    const { theme } = await getPublicBranding(app)
+    expect(theme.style).toMatchObject({ signin_background: 'spotlight', wordmark: 'gradient' })
+    expect(theme.configured).toBe(false)
+  })
+
+  it.each([
+    ['theme_radius', 'huge'],
+    ['theme_button', 'round'],
+    ['theme_depth', 'toString'],
+    ['theme_signin_background', 'video'],
+    ['theme_wordmark', 'rainbow'],
+  ])('rejects %s=%s with 422 naming the option and keeps the stored levels [spec: branding/invalid-style]', async (field, value) => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await seedProLicense(db)
+    await seedBrandingOption(db, 'branding_theme_radius', 'compact')
+
+    const form = new FormData()
+    form.set('theme_depth', 'raised')
+    form.set(field, value)
+    const res = await putBranding(app, headers, form)
+    expect(res.status).toBe(422)
+    const error = (await res.json()) as { error: { details: { metadata?: { field?: string } }[] } }
+    expect(error.error.details.some((detail) => detail.metadata?.field === field)).toBe(true)
+
+    expect((await getPublicBranding(app)).theme.style).toEqual({
+      radius: 'compact',
+      button: 'default',
+      depth: 'default',
+      signin_background: 'plain',
+      wordmark: 'solid',
+    })
+  })
+
+  it('rejects a style write with 402 without white_label and stores nothing [spec: branding/style-gated]', async () => {
+    const { app } = await createTestApp()
+    const headers = await adminHeaders(app)
+
+    const form = new FormData()
+    form.set('theme_radius', 'rounded')
+    form.set('theme_button', 'pill')
+    form.set('theme_depth', 'raised')
+    form.set('theme_signin_background', 'spotlight')
+    form.set('theme_wordmark', 'gradient')
+    const res = await putBranding(app, headers, form)
+    expect(res.status).toBe(402)
+
+    expect((await getPublicBranding(app)).theme.style).toEqual({
+      radius: 'default',
+      button: 'default',
+      depth: 'default',
+      signin_background: 'plain',
+      wordmark: 'solid',
+    })
+  })
+
+  it('returns every option to its default level when the theme is reset [spec: branding/style-reset]', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await seedProLicense(db)
+    await seedBrandingOption(db, 'branding_theme_radius', 'compact')
+    await seedBrandingOption(db, 'branding_theme_button', 'pill')
+    await seedBrandingOption(db, 'branding_theme_depth', 'raised')
+
+    const res = await app.request('/api/site/settings/branding/theme', { method: 'DELETE', headers })
+    expect(res.status).toBe(204)
+
+    expect((await getPublicBranding(app)).theme.style).toEqual({
+      radius: 'default',
+      button: 'default',
+      depth: 'default',
+      signin_background: 'plain',
+      wordmark: 'solid',
+    })
+  })
+})

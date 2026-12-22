@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { cacheInvalidatedAt, runWithCacheEvents } from '../../cache/context'
 import type { CachePolicy, DistributedCacheBackend } from '../../usecases/ports'
 import { createRuntimeCache, resolveCacheMode } from './runtime-cache'
 
@@ -56,18 +57,18 @@ describe('runtime cache', () => {
     expect(await cache.get(stringPolicy, 'present')).toMatchObject({ value: 'value', tier: 'memory' })
   })
 
-  it('coalesces concurrent loads for the same key', async () => {
-    let release: (value: string) => void = () => undefined
-    const loader = vi.fn(() => new Promise<string>((resolve) => (release = resolve)))
+  it('does not reuse a request-bound loader that remains pending', async () => {
+    const loader = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<string>(() => undefined))
+      .mockResolvedValue('recovered')
     const cache = createRuntimeCache({ mode: 'memory' })
 
-    const first = cache.getOrLoad(stringPolicy, 'a', loader)
-    const second = cache.getOrLoad(stringPolicy, 'a', loader)
-    expect(loader).toHaveBeenCalledTimes(1)
+    void cache.getOrLoad(stringPolicy, 'a', loader)
+    const recovered = cache.getOrLoad(stringPolicy, 'a', loader)
 
-    release('shared')
-    expect(await first).toMatchObject({ value: 'shared', tier: 'source' })
-    expect(await second).toMatchObject({ value: 'shared', tier: 'coalesced' })
+    expect(loader).toHaveBeenCalledTimes(2)
+    await expect(recovered).resolves.toMatchObject({ value: 'recovered', tier: 'source' })
   })
 
   it('uses the shorter negative-cache TTL', async () => {
@@ -177,6 +178,65 @@ describe('runtime cache', () => {
     expect(await cache.getOrLoad(stringPolicy, 'a', async () => 'source')).toMatchObject({
       value: 'source',
       tier: 'source',
+    })
+  })
+})
+
+describe('runtime cache notBefore', () => {
+  it('skips memory and distributed copies stored before notBefore and writes the reload through', async () => {
+    let now = 1_000
+    const { backend, values } = fakeBackend()
+    const cache = createRuntimeCache({ mode: 'distributed', distributed: backend, now: () => now })
+    const other = createRuntimeCache({ mode: 'distributed', distributed: backend, now: () => now })
+    await cache.getOrLoad(stringPolicy, 'a', async () => 'old')
+    expect((await other.getOrLoad(stringPolicy, 'a', async () => 'unused')).tier).toBe('distributed')
+
+    now = 1_100
+    expect(await other.getOrLoad(stringPolicy, 'a', async () => 'new', { notBefore: 1_050 })).toMatchObject({
+      value: 'new',
+      tier: 'source',
+    })
+    expect(JSON.parse(values.get('zpan:v2:test:a') ?? '{}')).toMatchObject({ value: 'new', storedAt: 1_100 })
+    now = 1_200
+    expect(await cache.getOrLoad(stringPolicy, 'a', async () => 'unused', { notBefore: 1_050 })).toMatchObject({
+      value: 'new',
+      tier: 'distributed',
+    })
+    expect(await cache.getOrLoad(stringPolicy, 'a', async () => 'unused', { notBefore: 1_050 })).toMatchObject({
+      value: 'new',
+      tier: 'memory',
+    })
+  })
+
+  it('dates a loaded value from when its load started', async () => {
+    let now = 1_000
+    const cache = createRuntimeCache({ mode: 'memory', now: () => now })
+    await cache.getOrLoad(stringPolicy, 'a', async () => {
+      now = 1_100
+      return 'read-before-the-write'
+    })
+
+    expect((await cache.getOrLoad(stringPolicy, 'a', async () => 'after', { notBefore: 1_050 })).value).toBe('after')
+  })
+
+  it('treats a distributed envelope without a store time as older than any notBefore', async () => {
+    const { backend, values } = fakeBackend()
+    values.set('zpan:v2:test:a', JSON.stringify({ freshUntil: 2_000, value: 'legacy' }))
+    const cache = createRuntimeCache({ mode: 'distributed', distributed: backend, now: () => 1_000 })
+
+    expect((await cache.getOrLoad(stringPolicy, 'a', async () => 'fresh', { notBefore: 500 })).value).toBe('fresh')
+  })
+
+  it('records when the current request invalidated a namespace', async () => {
+    const cache = createRuntimeCache({ mode: 'memory', now: () => 1_234 })
+    const off = createRuntimeCache({ mode: 'off' })
+
+    await runWithCacheEvents(async () => {
+      expect(cacheInvalidatedAt('test')).toBeUndefined()
+      await off.invalidate(stringPolicy, 'a')
+      expect(cacheInvalidatedAt('test')).toBeUndefined()
+      await cache.invalidate(stringPolicy, 'a')
+      expect(cacheInvalidatedAt('test')).toBe(1_234)
     })
   })
 })

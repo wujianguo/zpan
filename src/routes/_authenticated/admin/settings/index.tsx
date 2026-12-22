@@ -7,7 +7,7 @@ import {
   DEFAULT_SITE_NAME,
   SignupMode,
 } from '@shared/constants'
-import type { SiteSettings } from '@shared/schemas'
+import { isPublicOrigin, type SiteSettings } from '@shared/schemas'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { createFileRoute } from '@tanstack/react-router'
 import { Database, Globe2, Network, ShieldCheck, UserPlus } from 'lucide-react'
@@ -22,6 +22,7 @@ import { BrandingSection } from '@/components/admin/branding-section'
 import type { StorageQuotaUnit } from '@/components/admin/cloud-store-settings-section'
 import { EmailConfigSection } from '@/components/admin/email-config-section'
 import { ImageDomainProviderSection } from '@/components/admin/image-domain-provider-section'
+import { InviteCodesSection } from '@/components/admin/invite-codes-section'
 import { ProBadge } from '@/components/ProBadge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -59,16 +60,10 @@ const settingsSchema = z.object({
   sitePublicOrigin: z
     .string()
     .trim()
-    .url('Site URL must be a valid URL')
-    .refine((value) => {
-      const url = new URL(value)
-      return (
-        (url.protocol === 'http:' || url.protocol === 'https:') &&
-        url.pathname === '/' &&
-        url.search === '' &&
-        url.hash === ''
-      )
-    }, 'Site URL must be an HTTP or HTTPS origin without a path, query, or fragment'),
+    .refine(
+      (value) => value === '' || isPublicOrigin(value),
+      'Site URL must be an HTTP or HTTPS origin without a path, query, or fragment',
+    ),
   quotaValue: z.coerce.number<number>().positive('Quota must be a positive number'),
   quotaUnit: z.enum(['MB', 'GB']),
   teamQuotaValue: z.coerce.number<number>().positive('Quota must be a positive number'),
@@ -412,6 +407,17 @@ export function SettingsPage() {
   const savedQuota = bytesToDisplay(quotaBytes)
   const savedTeamQuota = bytesToDisplay(teamQuotaBytes)
   const savedRegistrationsEnabled = effectiveSignupMode === SignupMode.OPEN
+  const inviteOnly = effectiveSignupMode === SignupMode.INVITE_ONLY
+  const registrationDetails = savedRegistrationsEnabled
+    ? t('admin.settings.registrationHintOpen')
+    : inviteOnly
+      ? t('admin.settings.registrationHintInviteOnly')
+      : t('admin.settings.registrationHintClosed')
+  const registrationStatusLabel = savedRegistrationsEnabled
+    ? t('admin.auth.enabled')
+    : inviteOnly
+      ? t('admin.auth.registrationInviteOnly')
+      : t('common.disabled')
 
   if (isLoading) {
     return (
@@ -453,21 +459,14 @@ export function SettingsPage() {
             icon={<UserPlus className="size-4" />}
             title={t('admin.settings.registrationTitle')}
             description={t('admin.settings.registrationDescription')}
-            details={
-              savedRegistrationsEnabled
-                ? t('admin.settings.registrationHintOpen')
-                : t('admin.settings.registrationHintClosed')
-            }
-            status={
-              <SettingsStatusBadge
-                enabled={savedRegistrationsEnabled}
-                label={savedRegistrationsEnabled ? t('admin.auth.enabled') : t('common.disabled')}
-              />
-            }
+            details={registrationDetails}
+            status={<SettingsStatusBadge enabled={savedRegistrationsEnabled} label={registrationStatusLabel} />}
             proTooltip={t('admin.settings.registrationUpgradeHint')}
             editLabel={t('common.edit')}
             onEdit={() => setSettingsDrawer('registration')}
           />
+
+          {inviteOnly && <InviteCodesSection />}
 
           <SettingsItemCard
             icon={<ShieldCheck className="size-4" />}

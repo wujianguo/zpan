@@ -1,3 +1,122 @@
+## v2.9.0 — 2026-08-30 · External OAuth apps & Agent access
+
+### Features
+- **External OAuth applications** — ZPan is now a discoverable OAuth 2.1
+  resource with protected-resource and authorization-server metadata, dynamic
+  client registration, PKCE, Rich Authorization Requests, workspace-aware
+  consent, DPoP-bound access tokens, token exchange, and JWT revocation.
+- **Application and grant management** — administrators can inspect every
+  dynamically registered application on an instance, while users can review
+  application names and client IDs, inspect complete scope details, see real
+  last-used timestamps, and revoke individual workspace grants.
+- **Self-describing Agent API** — the canonical OpenAPI document publishes
+  OAuth scopes and stable operation IDs, Arazzo describes the upload lifecycle,
+  and create-object responses contain authoritative single- and multipart-upload
+  instructions for generic controllers.
+- **Realmroot integration** — Agent Skills Discovery publishes the optional
+  digest-pinned `use-zpan` Skill, with workspace Contexts and least-privilege
+  delegated access. Agent-created files and downloads now retain actor identity
+  for user-facing attribution and audit records.
+- **Unified authorization** — browser sessions, API keys, downloaders, and
+  delegated OAuth principals now pass through the same protocol-neutral scope,
+  workspace, role, and resource-state policies. OAuth never bypasses normal
+  administrator constraints.
+- **Agent capacity purchases** — delegated uploads can recover from insufficient
+  quota through controller-approved x402 capacity purchases with durable,
+  tenant-scoped idempotency.
+- **Custom image domains** — configure and verify custom-domain providers,
+  automate Cloudflare hostname setup, and serve correct public image links on
+  both Workers and Node deployments.
+
+### Improvements and fixes
+- Added explicit DPoP challenges and server-side diagnostics for invalid proofs,
+  preserved OAuth continuation through sign-in, trusted official Worker preview
+  origins, synchronized registered-client scopes, and corrected multi-workspace
+  consent handling.
+- OAuth grant activity now updates from real authenticated requests with bounded
+  database writes; revoked grants immediately invalidate otherwise live tokens.
+- Fixed S3 copy requests on Cloudflare Workers by preserving the signed
+  `x-amz-copy-source` header, along with release-gate regressions in archive
+  processing, application listings, and consent presentation.
+- Added actor-aware audit displays and on-demand creator profiles, constrained
+  long metadata in file and profile surfaces, and unified file action menus.
+- Reduced database round trips and added layered caching across WebDAV, file
+  browsing, downloads, and authentication hot paths. List pages now use stable
+  cursor pagination and realtime updates without frontend polling.
+- Hardened Worker cache initialization, downloader bootstrap credentials,
+  capacity-purchase recovery, API-key persistence, CI isolation, Docker checks,
+  and the TypeScript 7 toolchain.
+
+> **Compatibility notes:** New persistent identifiers use opaque Base62 values,
+> so API consumers must not parse IDs. IDs and links created before v2.9 keep
+> working unchanged, and upgrading needs no action. See the optional
+> normalization below.
+> Resource APIs use canonical REST routes and structured errors. The final OAuth
+> contract intentionally removes the fixed ZPan client, Restish profiles/plugin,
+> credential helpers, and the non-standard authorization-constraints extension.
+
+### Optional: normalize historical IDs
+
+Most instances should skip this. `pnpm ids:normalize` rewrites the IDs written before
+v2.9 into Base62. In doing so it **breaks every existing share, image and invite
+link**, signs everyone out, revokes OAuth grants and dynamic clients, and
+disables every downloader until it is paired again. API keys and device codes
+stay valid.
+
+1. Stop all writes, including API, WebDAV, background jobs, queue consumers and
+   downloaders, and stop every old process or isolate. Finish or abort active
+   multipart uploads, archive jobs and download tasks.
+2. Back up the database and record the row counts. On D1, export it and work on a
+   local SQLite replica.
+3. Run a dry run (the default), which prints counts only:
+   `pnpm ids:normalize -- --sqlite ./copy.db`
+4. Apply it to the copy, keeping a backup. On D1, also emit the SQL plan:
+   `pnpm ids:normalize -- --sqlite ./copy.db --apply --backup ./copy.pre.db --emit-d1-sql ./plan.sql`
+   The plan contains old and new public tokens. Keep it private and delete it
+   once the rollback window has passed.
+5. Run the plan on a fresh local D1 database. `PRAGMA foreign_key_check` must
+   return no rows, and every row in `_zpan_id_normalization_assertions` must
+   have `violations = 0`.
+6. Run the same plan on production as one batch, without splitting it. If it
+   exceeds a D1 limit, stop; a database that large needs a phased migration.
+7. Reopen writes once the share, image, upload, WebDAV, downloader and OAuth
+   checks pass. Then tell users that their old links are gone and that they
+   need to sign in again.
+
+To roll back, restore the full backup and deploy the previous build. Do not try
+to reverse the mapping in place, because the deleted sessions and grants cannot
+be rebuilt.
+
+[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.9.0)
+
+## v2.8.3 — 2026-08-30
+
+### Fixes
+- Restricted workspace background-job controls to editors and administrators.
+- Centralized downloader credential authorization and refreshed the Docker
+  GeoIP database source.
+- Updated dependencies to resolve release security advisories.
+
+[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.3)
+
+## v2.8.2 — 2026-08-03
+
+### Security
+- Blocked IPv6 transition-address variants that could bypass outbound-request
+  SSRF protections.
+- Escaped user-controlled content in notification emails.
+- Updated release dependencies and regenerated the OpenAPI client against the
+  secured authentication stack.
+
+[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.2)
+
+## v2.8.1 — 2026-07-24
+
+### Performance
+- Reduced D1 write amplification in database-backed request flows.
+
+[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.1)
+
 ## v2.8.0 — 2026-07-24 · Admin analytics & operations
 
 ### Features
@@ -36,6 +155,15 @@
 > `204 No Content`, and status transitions use resource status endpoints.
 > Landing-page shares are now publicly accessible by default unless explicitly
 > configured as private.
+
+### Upgrade steps
+
+Admin analytics start counting when v2.8 first runs. To recover sign-up history and recent activity from before the upgrade, run the backfill once after the upgrade is live, from a checkout of the same version. Run it without `--apply` first to see what it will change, then again with `--apply`:
+
+- D1: `pnpm stats:backfill -- --d1 <your-database> --remote`
+- SQLite: `pnpm stats:backfill -- --sqlite <path>`
+
+It is safe to rerun. Remote Turso databases are not supported. Skipping it only leaves the analytics before the upgrade blank.
 
 [Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.0)
 

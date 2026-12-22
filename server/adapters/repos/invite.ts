@@ -1,18 +1,18 @@
-import { and, count, desc, eq, getTableColumns, gt, isNull, or, sql } from 'drizzle-orm'
-import { customAlphabet, nanoid } from 'nanoid'
+import { and, desc, eq, gt, isNull, or } from 'drizzle-orm'
+import { generateId, generateToken } from '../../../shared/ids'
+import { user } from '../../db/auth-schema'
 import { inviteCodes } from '../../db/schema'
 import type { Database } from '../../platform/interface'
-import type { InviteCodeRecord, InviteRepo } from '../../usecases/ports'
-
-const generateCode = customAlphabet('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ', 8)
+import type { InviteCodeListItem, InviteCodeRecord, InviteRepo } from '../../usecases/ports'
+import { afterCreatedAtId, keysetPage } from './keyset'
 
 export function createInviteRepo(db: Database): InviteRepo {
   return {
     async generate(adminUserId, quantity, expiresAt) {
       const now = new Date()
       const rows: InviteCodeRecord[] = Array.from({ length: quantity }, () => ({
-        id: nanoid(),
-        code: generateCode(),
+        id: generateId(),
+        code: generateToken(10),
         createdBy: adminUserId,
         usedBy: null,
         usedAt: null,
@@ -54,22 +54,20 @@ export function createInviteRepo(db: Database): InviteRepo {
       return updated.length > 0 ? 'ok' : 'already_used'
     },
 
-    async list(page, pageSize) {
+    async list({ pageSize, after }) {
       const rows = await db
-        .select({
-          ...getTableColumns(inviteCodes),
-          pageTotal: sql<number>`COUNT(*) OVER()`.as('page_total'),
-        })
+        .select({ code: inviteCodes, redeemerName: user.name, redeemerEmail: user.email })
         .from(inviteCodes)
-        .orderBy(desc(inviteCodes.createdAt))
-        .limit(pageSize)
-        .offset((page - 1) * pageSize)
-      let total = Number(rows[0]?.pageTotal ?? 0)
-      if (rows.length === 0 && page > 1) {
-        const totalResult = await db.select({ count: count() }).from(inviteCodes)
-        total = totalResult[0]?.count ?? 0
-      }
-      return { items: rows.map(({ pageTotal: _, ...row }) => row), total }
+        .leftJoin(user, eq(user.id, inviteCodes.usedBy))
+        .where(afterCreatedAtId(inviteCodes.createdAt, inviteCodes.id, after))
+        .orderBy(desc(inviteCodes.createdAt), desc(inviteCodes.id))
+        .limit(pageSize + 1)
+      const page = keysetPage(rows, pageSize, (row) => ({ createdAt: row.code.createdAt, id: row.code.id }))
+      const items = page.rows.map(({ code, redeemerName, redeemerEmail }): InviteCodeListItem => {
+        if (redeemerName === null || redeemerEmail === null) return code
+        return { ...code, usedByUser: { name: redeemerName, email: redeemerEmail } }
+      })
+      return { items, nextBoundary: page.next }
     },
 
     async delete(codeId) {

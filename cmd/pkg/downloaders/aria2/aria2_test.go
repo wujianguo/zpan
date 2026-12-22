@@ -16,6 +16,8 @@ import (
 	"github.com/Braurbeki/arigo"
 	"github.com/cenkalti/rpc2"
 	"github.com/saltbo/zpan/internal/downloader"
+	"github.com/saltbo/zpan/pkg/downloaders/core"
+	"github.com/saltbo/zpan/pkg/torrentmeta"
 )
 
 func downloadTask(id, sourceType, sourceURI string) downloader.DownloadTask {
@@ -64,7 +66,7 @@ func TestAria2StartArgs(t *testing.T) {
 		StateDir:               stateDir,
 		ListenPort:             51413,
 		MaxConcurrentDownloads: 25,
-		BtTrackers:             "udp://custom.example:1337/announce",
+		Trackers:               core.TrackerSource{List: "udp://custom.example:1337/announce"},
 	}).startArgs("6800")
 	if err != nil {
 		t.Fatal(err)
@@ -100,10 +102,10 @@ func TestAria2ConstructorAndMetadata(t *testing.T) {
 		SeedEnabled:            true,
 		SeedDuration:           time.Hour,
 		SeedRatio:              1.5,
+		BTTrackers:             "udp://tracker.example:1337/announce",
 		Aria2: downloader.Aria2Config{
-			URL:        "ws://127.0.0.1:6800/jsonrpc",
-			Secret:     "secret",
-			BtTrackers: "udp://tracker.example:1337/announce",
+			URL:    "ws://127.0.0.1:6800/jsonrpc",
+			Secret: "secret",
 		},
 	}
 	d, err := New(cfg)
@@ -117,7 +119,7 @@ func TestAria2ConstructorAndMetadata(t *testing.T) {
 	if got := a.Capabilities().SourceTypes; len(got) != 3 || got[0] != "magnet" {
 		t.Fatalf("unexpected capabilities %#v", got)
 	}
-	if !a.Managed || !a.RetainSeed || a.Secret != "secret" || a.MaxConcurrentDownloads != 12 || a.SeedRatio != 1.5 {
+	if !a.Managed || !a.RetainSeed || a.Secret != "secret" || a.Trackers.List != "udp://tracker.example:1337/announce" || a.MaxConcurrentDownloads != 12 || a.SeedRatio != 1.5 {
 		t.Fatalf("unexpected constructed downloader: %#v", a)
 	}
 	a.Managed = false
@@ -371,7 +373,7 @@ func TestAria2RuntimeConversionHelpers(t *testing.T) {
 	}
 
 	trackers := make([][]string, 1)
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		trackers[0] = append(trackers[0], fmt.Sprintf("udp://tracker-%02d/announce", i))
 	}
 	trackers[0] = append(trackers[0], "udp://tracker-00/announce", "")
@@ -599,5 +601,39 @@ func TestResultFromAria2FilesWrapsSingleFileBTTask(t *testing.T) {
 	}
 	if result.Name != "Iron.Lung.2026.1080p.WEBRip.10Bit.DDP.5.1.x265-NeoNoir" {
 		t.Fatalf("expected torrent name wrapper dir, got %s", result.Name)
+	}
+}
+
+func TestAria2TorrentMetadataReadsOnlyThisTorrentsFile(t *testing.T) {
+	dir := t.TempDir()
+	a := Aria2{Dir: dir}
+	info := []byte("d4:name1:ae")
+	data := append(append([]byte("d4:info"), info...), 'e')
+	hash := torrentmeta.InfoHash(info)
+	magnet := downloadTask("task-1", "magnet", "magnet:?xt=urn:btih:"+hash)
+	taskDir := filepath.Join(dir, "task-1")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.TorrentMetadata(context.Background(), magnet); !errors.Is(err, downloader.ErrTorrentMetadataPending) {
+		t.Fatalf("err = %v", err)
+	}
+	// Some other .torrent in the folder is not this torrent's metadata.
+	if err := os.WriteFile(filepath.Join(taskDir, "payload.torrent"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.TorrentMetadata(context.Background(), magnet); !errors.Is(err, downloader.ErrTorrentMetadataPending) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, hash+".torrent"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.TorrentMetadata(context.Background(), magnet); err != nil || string(got) != string(data) {
+		t.Fatalf("data = %q, %v", got, err)
+	}
+	// An http task has no metadata, and says so rather than staying pending.
+	_, err := a.TorrentMetadata(context.Background(), downloadTask("task-1", "http", "https://example.com/a"))
+	if err == nil || errors.Is(err, downloader.ErrTorrentMetadataPending) {
+		t.Fatalf("http err = %v", err)
 	}
 }

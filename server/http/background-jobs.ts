@@ -1,8 +1,13 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
 import { AuthorizationScope } from '@shared/authorization'
-import { createBackgroundJobRequestSchema, cursorPageSchema, listBackgroundJobsQuerySchema } from '../../shared/schemas'
-import { requireAuth } from '../middleware/auth'
-import type { Env } from '../middleware/platform'
+import {
+  createBackgroundJobRequestSchema,
+  cursorPageSchema,
+  listBackgroundJobsQuerySchema,
+  opaqueIdSchema,
+} from '../../shared/schemas'
+import { authzActorIdentity } from '../middleware/platform'
+import { backgroundJobsEnabled } from '../platform/interface'
 import {
   cancelBackgroundJob,
   createBackgroundJob,
@@ -11,7 +16,7 @@ import {
   listBackgroundJobs,
   retryBackgroundJob,
 } from '../usecases/background-job'
-import { BackgroundJobError, notFound } from '../usecases/ports'
+import { BackgroundJobError, backgroundJobsUnavailable, notFound } from '../usecases/ports'
 import { authRoute, errorResponse, jsonBody, jsonContent } from './openapi'
 import {
   createdAtIdCursorCodec,
@@ -19,6 +24,7 @@ import {
   encodeNextPageToken,
   pageQueryFingerprint,
 } from './page-token'
+import { createRouter } from './router'
 
 // BackgroundJob is already wire-shaped (ISO string timestamps) — no DTO mapper.
 const backgroundJobProgressSchema = z.object({
@@ -29,11 +35,11 @@ const backgroundJobProgressSchema = z.object({
   currentFilename: z.string().nullable(),
 })
 
-const backgroundJobSchema = z
+export const backgroundJobSchema = z
   .object({
-    id: z.string(),
-    orgId: z.string(),
-    userId: z.string(),
+    id: opaqueIdSchema,
+    orgId: opaqueIdSchema,
+    userId: opaqueIdSchema,
     type: z.string(),
     status: z.string(),
     targetFolder: z.string().nullable(),
@@ -66,10 +72,7 @@ function requireOrg(c: { get(key: 'orgId'): string | null }): string {
 }
 
 const listRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.DOWNLOAD_TASKS_READ],
-  },
+  { scopes: [AuthorizationScope.BACKGROUND_JOBS_READ] },
   {
     operationId: 'listBackgroundJobs',
     summary: 'List background jobs',
@@ -85,27 +88,24 @@ const listRoute = authRoute(
 )
 
 const createJobRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.BACKGROUND_JOBS_CREATE], minTeamRole: 'editor' },
   {
     operationId: 'createBackgroundJob',
     summary: 'Create background job',
     tags: ['Background Jobs'],
     method: 'post',
     path: '/',
-    middleware: [requireAuth] as const,
     request: jsonBody(createBackgroundJobRequestSchema),
     responses: {
       201: jsonContent(backgroundJobSchema, 'Created background job'),
+      503: errorResponse('Background jobs are unavailable in this environment'),
       404: errorResponse('Not found'),
     },
   },
 )
 
 const statsRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.DOWNLOAD_TASKS_READ],
-  },
+  { scopes: [AuthorizationScope.BACKGROUND_JOBS_READ] },
   {
     operationId: 'getBackgroundJobStats',
     summary: 'Get active background job count',
@@ -120,17 +120,14 @@ const statsRoute = authRoute(
 )
 
 const getJobRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.DOWNLOAD_TASKS_READ],
-  },
+  { scopes: [AuthorizationScope.BACKGROUND_JOBS_READ] },
   {
     operationId: 'getBackgroundJob',
     summary: 'Get background job',
     tags: ['Background Jobs'],
     method: 'get',
     path: '/{id}',
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       200: jsonContent(backgroundJobSchema, 'Background job'),
       404: errorResponse('Not found'),
@@ -139,15 +136,14 @@ const getJobRoute = authRoute(
 )
 
 const cancelJobRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.BACKGROUND_JOBS_UPDATE], minTeamRole: 'editor' },
   {
     operationId: 'cancelBackgroundJob',
     summary: 'Cancel background job',
     tags: ['Background Jobs'],
     method: 'put',
     path: '/{id}/status',
-    middleware: [requireAuth] as const,
-    request: { params: z.object({ id: z.string() }), ...jsonBody(cancelJobSchema) },
+    request: { params: z.object({ id: opaqueIdSchema }), ...jsonBody(cancelJobSchema) },
     responses: {
       200: jsonContent(backgroundJobSchema, 'Canceled background job'),
       404: errorResponse('Not found'),
@@ -157,24 +153,24 @@ const cancelJobRoute = authRoute(
 )
 
 const retryJobRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.BACKGROUND_JOBS_UPDATE], minTeamRole: 'editor' },
   {
     operationId: 'retryBackgroundJob',
     summary: 'Retry background job',
     tags: ['Background Jobs'],
     method: 'post',
     path: '/{id}/retries',
-    middleware: [requireAuth] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       201: jsonContent(backgroundJobSchema, 'Retried background job'),
+      503: errorResponse('Background jobs are unavailable in this environment'),
       404: errorResponse('Not found'),
       409: errorResponse('Background job cannot be retried'),
     },
   },
 )
 
-const app = new OpenAPIHono<Env>()
+const app = createRouter()
 
 const backgroundJobs = app
   .openapi(listRoute, async (c) => {
@@ -208,10 +204,16 @@ const backgroundJobs = app
     return c.json({ activeCount }, 200)
   })
   .openapi(createJobRoute, async (c) => {
+    if (!backgroundJobsEnabled(c.get('platform'))) throw backgroundJobsUnavailable()
     const orgId = requireOrg(c)
     const userId = c.get('userId')
     if (!userId) throw new BackgroundJobError('not_found')
-    return c.json(await createBackgroundJob(c.get('deps'), { orgId, userId, request: c.req.valid('json') }), 201)
+    const createdBy = authzActorIdentity(c.get('authzContext'))
+    if (!createdBy) throw new Error('authenticated_actor_missing')
+    return c.json(
+      await createBackgroundJob(c.get('deps'), { orgId, userId, createdBy, request: c.req.valid('json') }),
+      201,
+    )
   })
   .openapi(getJobRoute, async (c) =>
     c.json(await getBackgroundJob(c.get('deps'), requireOrg(c), c.req.valid('param').id), 200),
@@ -219,8 +221,11 @@ const backgroundJobs = app
   .openapi(cancelJobRoute, async (c) =>
     c.json(await cancelBackgroundJob(c.get('deps'), requireOrg(c), c.req.valid('param').id), 200),
   )
-  .openapi(retryJobRoute, async (c) =>
-    c.json(await retryBackgroundJob(c.get('deps'), requireOrg(c), c.req.valid('param').id), 201),
-  )
+  .openapi(retryJobRoute, async (c) => {
+    if (!backgroundJobsEnabled(c.get('platform'))) throw backgroundJobsUnavailable()
+    const createdBy = authzActorIdentity(c.get('authzContext'))
+    if (!createdBy) throw new Error('authenticated_actor_missing')
+    return c.json(await retryBackgroundJob(c.get('deps'), requireOrg(c), c.req.valid('param').id, createdBy), 201)
+  })
 
 export default backgroundJobs

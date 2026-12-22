@@ -1,18 +1,18 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
 import { AuthorizationScope } from '@shared/authorization'
-import { cursorPageQuerySchema, cursorPageSchema, restoreObjectSchema } from '@shared/schemas'
-import type { Env } from '../middleware/platform'
+import { cursorPageQuerySchema, cursorPageSchema, opaqueIdSchema, restoreObjectSchema } from '@shared/schemas'
 import { deleteObject, getTrashObject, listTrashedObjects, restoreObject } from '../usecases/object'
 import { badRequest, type Matter, notFound } from '../usecases/ports'
 import { authRoute, errorResponse, jsonBody, jsonContent } from './openapi'
 import { decodeOptionalPageToken, encodeNextPageToken, pageQueryFingerprint, trashCursorCodec } from './page-token'
+import { createRouter } from './router'
 
 // The trashed-object wire shape mirrors the live Matter model; trash is a
 // grouping/view of `objects`, not a separate resource.
 const matterSchema = z
   .object({
-    id: z.string(),
-    orgId: z.string(),
+    id: opaqueIdSchema,
+    orgId: opaqueIdSchema,
     alias: z.string(),
     name: z.string(),
     type: z.string(),
@@ -20,7 +20,7 @@ const matterSchema = z
     dirtype: z.number().int().nullable(),
     parent: z.string(),
     object: z.string(),
-    storageId: z.string(),
+    storageId: opaqueIdSchema,
     status: z.string(),
     trashedAt: z.number().int().nullable(),
     createdAt: z.string(),
@@ -50,14 +50,10 @@ function toMatterDTO(m: Matter): MatterDTO {
 }
 
 const trashPageSchema = cursorPageSchema(matterSchema, 'TrashObjectPage')
-const idParam = z.object({ id: z.string() })
+const idParam = z.object({ id: opaqueIdSchema })
 
 const listTrashRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.OBJECTS_READ],
-    minTeamRole: 'viewer',
-  },
+  { scopes: [AuthorizationScope.OBJECTS_READ], minTeamRole: 'viewer' },
   {
     operationId: 'listTrashObjects',
     summary: 'List trashed objects',
@@ -73,11 +69,7 @@ const listTrashRoute = authRoute(
 )
 
 const getTrashObjectRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.OBJECTS_READ],
-    minTeamRole: 'viewer',
-  },
+  { scopes: [AuthorizationScope.OBJECTS_READ], minTeamRole: 'viewer' },
   {
     operationId: 'getTrashObject',
     summary: 'Get trashed object',
@@ -94,11 +86,7 @@ const getTrashObjectRoute = authRoute(
 )
 
 const restoreObjectRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.OBJECTS_UPDATE],
-    minTeamRole: 'editor',
-  },
+  { scopes: [AuthorizationScope.OBJECTS_UPDATE], minTeamRole: 'editor' },
   {
     operationId: 'restoreObject',
     summary: 'Restore trashed object',
@@ -116,11 +104,7 @@ const restoreObjectRoute = authRoute(
 )
 
 const purgeObjectRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.OBJECTS_PURGE],
-    minTeamRole: 'editor',
-  },
+  { scopes: [AuthorizationScope.OBJECTS_PURGE], minTeamRole: 'editor' },
   {
     operationId: 'purgeTrashObject',
     summary: 'Permanently delete trashed object',
@@ -136,7 +120,7 @@ const purgeObjectRoute = authRoute(
   },
 )
 
-const app = new OpenAPIHono<Env>()
+const app = createRouter()
 
 const trash = app
   .openapi(listTrashRoute, async (c) => {

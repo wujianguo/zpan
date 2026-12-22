@@ -1,44 +1,30 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
 import type { Context } from 'hono'
 import { ZPAN_CLOUD_URL_DEFAULT } from '../../../shared/constants'
 import type { BindingState } from '../../../shared/types'
 import { originFromRequestUrl } from '../../domain/site-public-origin'
-import { requireAdmin, requireAuth } from '../../middleware/auth'
+import { requestLanguage } from '../../middleware/error-handler'
+import { licenseRequestHost, loadRequestBindingState } from '../../middleware/license-host'
 import type { Env } from '../../middleware/platform'
+import { localizeMessage, textMessage } from '../../usecases/ports'
 import { runtimeInfo } from '../../usecases/site/instance-info'
-import {
-  initiatePairing,
-  loadBindingState,
-  normalizeHost,
-  pollPairing,
-  triggerRefresh,
-  unbindLicense,
-} from '../../usecases/site/licensing'
+import { initiatePairing, pollPairing, triggerRefresh, unbindLicense } from '../../usecases/site/licensing'
 import { getSitePublicOrigin } from '../../usecases/site/public-origin'
 import { authRoute, errorResponse, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 
 function getCloudBaseUrl(c: Context<Env>): string {
   return c.get('platform').getEnv('ZPAN_CLOUD_URL') ?? ZPAN_CLOUD_URL_DEFAULT
 }
 
 async function getInstanceOrigin(c: Context<Env>): Promise<string | null> {
+  if (c.get('platform').getEnv('ZPAN_PREVIEW') === 'true') return new URL(c.req.url).origin
   return (await getSitePublicOrigin(c.get('deps'))) ?? originFromRequestUrl(c.req.url)
 }
 
 async function requireInstanceOrigin(c: Context<Env>): Promise<string> {
   return (await getInstanceOrigin(c)) ?? new URL(c.req.url).origin
-}
-
-async function configuredPublicHost(c: Context<Env>): Promise<string | null> {
-  const origin = await getInstanceOrigin(c)
-  return origin ? new URL(origin).host : null
-}
-
-async function getRequestHost(c: Context<Env>): Promise<string> {
-  const configured = await getSitePublicOrigin(c.get('deps'))
-  if (configured) return new URL(configured).host
-  const forwardedHost = c.req.header('x-forwarded-host') ?? c.req.header('host')
-  return normalizeHost(forwardedHost) ?? new URL(c.req.url).host
 }
 
 function cloudDashboardUrl(cloudBaseUrl: string): string {
@@ -79,53 +65,49 @@ const pairingStatusSchema = z
   .openapi('LicensePairingStatus')
 
 const entitlementsRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.LICENSING_READ] },
   {
     operationId: 'getLicenseEntitlements',
     summary: 'Get the current user-visible license entitlements',
     tags: ['Licensing'],
     method: 'get',
     path: '/entitlements',
-    middleware: [requireAuth] as const,
     responses: { 200: jsonContent(licenseEntitlementsSchema, 'License entitlements') },
   },
 )
 
 const bindingRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.LICENSING_READ], siteRole: 'admin' },
   {
     operationId: 'getLicenseBinding',
     summary: 'Get license binding details',
     tags: ['Licensing'],
     method: 'get',
     path: '/binding',
-    middleware: [requireAdmin] as const,
     responses: { 200: jsonContent(bindingStateSchema, 'License binding') },
   },
 )
 
 const initiatePairingRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.LICENSING_UPDATE], siteRole: 'admin' },
   {
     operationId: 'initiateLicensePairing',
     summary: 'Initiate cloud pairing',
     tags: ['Licensing'],
     method: 'post',
     path: '/pairings',
-    middleware: [requireAdmin] as const,
     responses: { 200: jsonContent(pairingSchema, 'Pairing') },
   },
 )
 
 const pollPairingRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.LICENSING_READ], siteRole: 'admin' },
   {
     operationId: 'pollLicensePairing',
     summary: 'Poll cloud pairing status',
     tags: ['Licensing'],
     method: 'get',
     path: '/pairings/{code}',
-    middleware: [requireAdmin] as const,
     request: { params: z.object({ code: z.string() }) },
     responses: {
       200: jsonContent(pairingStatusSchema, 'Pairing status'),
@@ -135,14 +117,13 @@ const pollPairingRoute = authRoute(
 )
 
 const refreshRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.LICENSING_UPDATE], siteRole: 'admin' },
   {
     operationId: 'refreshLicense',
     summary: 'Refresh the license',
     tags: ['Licensing'],
     method: 'post',
     path: '/refresh-runs',
-    middleware: [requireAdmin] as const,
     responses: {
       200: jsonContent(z.object({ success: z.boolean(), last_refresh_at: z.number().int().nullable() }), 'Refreshed'),
     },
@@ -150,14 +131,13 @@ const refreshRoute = authRoute(
 )
 
 const unbindRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.LICENSING_UPDATE], siteRole: 'admin' },
   {
     operationId: 'unbindLicense',
     summary: 'Unbind the license',
     tags: ['Licensing'],
     method: 'delete',
     path: '/binding',
-    middleware: [requireAdmin] as const,
     responses: {
       204: { description: 'Unbound' },
       502: errorResponse('Cloud unbind failed'),
@@ -167,17 +147,13 @@ const unbindRoute = authRoute(
 
 async function loadCurrentBinding(c: Context<Env>) {
   const cloudBaseUrl = getCloudBaseUrl(c)
-  const currentHost =
-    (await configuredPublicHost(c)) ??
-    normalizeHost(c.req.header('x-forwarded-host') ?? c.req.header('host')) ??
-    new URL(c.req.url).host
   return {
-    ...(await loadBindingState(c.get('deps'), { currentHost, cloudBaseUrl })),
+    ...(await loadRequestBindingState(c, cloudBaseUrl)),
     cloud_dashboard_url: cloudDashboardUrl(cloudBaseUrl),
   } satisfies BindingState
 }
 
-export const licensing = new OpenAPIHono<Env>().openapi(entitlementsRoute, async (c) => {
+export const licensing = createRouter().openapi(entitlementsRoute, async (c) => {
   const state = await loadCurrentBinding(c)
   return c.json(
     {
@@ -190,10 +166,18 @@ export const licensing = new OpenAPIHono<Env>().openapi(entitlementsRoute, async
   )
 })
 
-const adminApp = new OpenAPIHono<Env>()
+const adminApp = createRouter()
 
 export const licensingAdmin = adminApp
-  .openapi(bindingRoute, async (c) => c.json(await loadCurrentBinding(c), 200))
+  .openapi(bindingRoute, async (c) => {
+    const state = await loadCurrentBinding(c)
+    // The refresh error is a product message, shown in the request's language.
+    c.header('Vary', 'Accept-Language', { append: true })
+    const lastRefreshError = state.last_refresh_error
+      ? localizeMessage(textMessage(state.last_refresh_error), requestLanguage(c.req.raw))
+      : undefined
+    return c.json({ ...state, last_refresh_error: lastRefreshError }, 200)
+  })
   .openapi(initiatePairingRoute, async (c) => {
     const pairing = await initiatePairing(c.get('deps'), {
       baseUrl: getCloudBaseUrl(c),
@@ -206,7 +190,7 @@ export const licensingAdmin = adminApp
     const result = await pollPairing(c.get('deps'), {
       baseUrl: getCloudBaseUrl(c),
       code: c.req.valid('param').code,
-      currentHost: await getRequestHost(c),
+      currentHost: await licenseRequestHost(c),
     })
     if (!result.ok) throw result.error
     if (result.status === 'approved') {

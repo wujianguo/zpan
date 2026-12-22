@@ -1,5 +1,5 @@
-import { nanoid } from 'nanoid'
 import { z } from 'zod'
+import { generateId } from '../../../shared/ids'
 import { hasFeature } from '../../domain/licensing'
 import { currentTrafficPeriod } from '../../domain/quota'
 import type {
@@ -17,6 +17,7 @@ export type { TrafficReportSource } from '../ports'
 
 export type CloudTrafficMeteringDeps = {
   licenseBinding: LicenseBindingRepo
+  licenseCloudBaseUrl?: string
   licensingCloud: LicensingCloudGateway
   cloudTrafficReports: CloudTrafficReportRepo
 }
@@ -62,7 +63,7 @@ export async function reportTrafficEgress(
     throw new Error('storage_egress_pricing_missing')
   }
 
-  const eventId = params.eventId ?? `traffic_${nanoid()}`
+  const eventId = params.eventId ?? `traffic_${generateId()}`
   const existing = params.eventIdIsNew ? undefined : await deps.cloudTrafficReports.findByEventId(eventId)
   const period = existing?.period ?? currentTrafficPeriod(now)
   if (existing) {

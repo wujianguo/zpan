@@ -3,12 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { nanoid } from 'nanoid'
+import { generateId } from '../shared/ids'
 
 export const PREVIEW_ADMIN_EMAIL = 'admin@zpan.space'
 
-const STAGING_D1_DB = 'zpan-db-staging'
-const STAGING_ENV = 'staging'
+const STAGING_D1_DB = 'zpan-db-preview'
 
 interface SeedSqlOptions {
   email: string
@@ -60,10 +59,10 @@ export function buildWranglerArgs(sqlFile: string): string[] {
     'wrangler',
     'd1',
     'execute',
-    STAGING_D1_DB,
+    'PREVIEW_DB',
     '--remote',
-    '--env',
-    STAGING_ENV,
+    '--config',
+    'wrangler.preview-migrations.json',
     '--file',
     sqlFile,
   ]
@@ -98,8 +97,8 @@ credential source. Do not commit or print it.`)
   const sql = buildPreviewAdminSeedSql({
     email: PREVIEW_ADMIN_EMAIL,
     passwordHash: hashPassword(password),
-    userId: `preview-admin-${nanoid(12)}`,
-    accountId: `preview-admin-account-${nanoid(12)}`,
+    userId: generateId(),
+    accountId: generateId(),
     now: Date.now(),
   })
 

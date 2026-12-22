@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm'
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import type { MatterMetadata } from '../../shared/schemas/matter-metadata'
 import { organization } from './auth-schema'
 
 export const matters = sqliteTable(
@@ -18,10 +19,22 @@ export const matters = sqliteTable(
     status: text('status').notNull().default('draft'), // draft, active
     trashedAt: integer('trashed_at'), // null = live, epoch ms = in trash (soft delete)
     purgedAt: integer('purged_at'), // null = retained/billable, epoch ms = content permanently removed
+    createdByActorType: text('created_by_actor_type'),
+    createdByActorRef: text('created_by_actor_ref'),
+    createdByActorIssuer: text('created_by_actor_issuer'),
+    // The download task whose upload token created this matter; that token may
+    // delete only the files its own task created.
+    createdByTaskId: text('created_by_task_id'),
+    // File metadata keyed by namespace (shared/schemas/matter-metadata.ts).
+    metadata: text('metadata', { mode: 'json' }).$type<MatterMetadata>(),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
   },
   (t) => [
+    // The Movies and TV views list live matters by media kind, newest first.
+    index('matters_media_kind_idx')
+      .on(t.orgId, sql`${t.metadata} ->> '$.media.kind'`, sql`${t.createdAt} desc`, sql`${t.id} desc`)
+      .where(sql`${t.status} = 'active' AND ${t.trashedAt} IS NULL AND ${t.purgedAt} IS NULL`),
     index('matters_status_dir_created_idx').on(t.status, t.dirtype, t.createdAt),
     index('matters_webdav_path_idx').on(t.orgId, t.parent, t.name, t.status, t.trashedAt, t.purgedAt),
     index('matters_webdav_children_idx').on(
@@ -44,6 +57,8 @@ export const matters = sqliteTable(
       t.id,
     ),
     index('matters_trash_page_idx').on(t.orgId, t.status, t.purgedAt, t.trashedAt, t.createdAt, t.id),
+    // Counts references to a torrent's objects (`bt/…`) without a scan.
+    index('matters_storage_object_idx').on(t.storageId, t.object),
   ],
 )
 
@@ -68,7 +83,7 @@ export const webdavLocks = sqliteTable(
   'webdav_locks',
   {
     id: text('id').primaryKey(),
-    token: text('token').notNull().unique(),
+    token: text('token').notNull().unique(), // WebDAV opaquelocktoken URI value
     orgId: text('org_id').notNull(),
     resourcePath: text('resource_path').notNull(),
     owner: text('owner').notNull().default(''),
@@ -189,9 +204,6 @@ export const orgQuotaEntitlements = sqliteTable(
   (t) => [
     index('org_quota_entitlements_org_resource_idx').on(t.orgId, t.resourceType, t.status),
     index('org_quota_entitlements_org_type_idx').on(t.orgId, t.resourceType, t.entitlementType, t.status),
-    uniqueIndex('org_quota_entitlements_active_plan_uniq')
-      .on(t.orgId, t.resourceType, t.entitlementType)
-      .where(sql`status = 'active' AND entitlement_type = 'plan' AND source <> 'free_plan'`),
     uniqueIndex('org_quota_entitlements_source_resource_uniq').on(t.source, t.sourceId, t.resourceType),
   ],
 )
@@ -215,6 +227,28 @@ export const webhookEvents = sqliteTable(
     index('webhook_events_source_created_idx').on(t.source, t.createdAt),
     index('webhook_events_status_idx').on(t.status),
     index('webhook_events_processed_idx').on(t.processedAt),
+  ],
+)
+
+export const x402CapacityPurchaseIntents = sqliteTable(
+  'x402_capacity_purchase_intents',
+  {
+    id: text('id').primaryKey(),
+    orgId: text('org_id').notNull(),
+    resourceId: text('resource_id').notNull(),
+    requestHash: text('request_hash').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
+    cloudOrderId: text('cloud_order_id'),
+    cloudAttemptId: text('cloud_attempt_id'),
+    status: text('status').notNull().default('created'),
+    expiresAt: integer('expires_at', { mode: 'timestamp_ms' }),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('x402_capacity_purchase_intents_org_request_uniq').on(t.orgId, t.resourceId, t.requestHash),
+    uniqueIndex('x402_capacity_purchase_intents_org_idempotency_uniq').on(t.orgId, t.idempotencyKey),
+    index('x402_capacity_purchase_intents_attempt_idx').on(t.cloudAttemptId),
   ],
 )
 
@@ -345,6 +379,45 @@ export const backgroundJobs = sqliteTable(
     index('background_jobs_org_type_idx').on(t.orgId, t.type),
     index('background_jobs_created_idx').on(t.createdAt),
     index('background_jobs_org_page_idx').on(t.orgId, t.createdAt, t.id),
+    // One active scan per media library: a second enqueue loses the insert
+    // instead of starting a scan whose index the first one orphans. Also
+    // serves the scan lease lookup and its expiry.
+    uniqueIndex('background_jobs_active_media_library_scan_uniq')
+      .on(sql`${t.metadata} ->> '$.libraryId'`)
+      .where(sql`${t.type} = 'media_library_scan' AND ${t.status} IN ('queued', 'running')`),
+  ],
+)
+
+// A folder whose subtree ZPan indexes into <folder>/library.json. Keyed by
+// the folder's matter id so renames and moves keep the library attached.
+export const mediaLibraries = sqliteTable(
+  'media_libraries',
+  {
+    id: text('id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' }),
+    folderId: text('folder_id').notNull(),
+    // Feed format and subtree fingerprint of the last scan attempt
+    // (mediaLibraryScanFingerprint); the sweep rescans when it differs.
+    fingerprint: text('fingerprint'),
+    lastScannedAt: integer('last_scanned_at', { mode: 'timestamp_ms' }),
+    // Digest of the feed the last scan wrote, without its generatedAt, and the
+    // version of the index that write left (object, size, updated_at). A scan
+    // whose feed hashes the same skips the write unless the index changed
+    // since, as by a hand edit.
+    indexDigest: text('index_digest'),
+    indexVersion: text('index_version'),
+    createdByUserId: text('created_by_user_id').notNull(),
+    createdByActorType: text('created_by_actor_type').notNull(),
+    createdByActorRef: text('created_by_actor_ref'),
+    createdByActorIssuer: text('created_by_actor_issuer'),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('media_libraries_org_folder_uniq').on(t.orgId, t.folderId),
+    index('media_libraries_org_page_idx').on(t.orgId, t.createdAt, t.id),
   ],
 )
 
@@ -393,6 +466,9 @@ export const downloadTasks = sqliteTable(
     id: text('id').primaryKey(),
     orgId: text('org_id').notNull(),
     createdByUserId: text('created_by_user_id').notNull(),
+    requestedByActorType: text('requested_by_actor_type'),
+    requestedByActorRef: text('requested_by_actor_ref'),
+    requestedByActorIssuer: text('requested_by_actor_issuer'),
     sourceType: text('source_type').notNull(),
     sourceUri: text('source_uri').notNull(),
     displayName: text('display_name'),
@@ -424,8 +500,18 @@ export const downloadTasks = sqliteTable(
     startedAt: integer('started_at', { mode: 'timestamp_ms' }),
     finishedAt: integer('finished_at', { mode: 'timestamp_ms' }),
     deletedAt: integer('deleted_at', { mode: 'timestamp_ms' }),
+    // Torrents (ADR 0019): the v1 infoHash once known, the
+    // torrent this task fills or waits for, and its role: 'fill' for the task
+    // whose download is the torrent's first, 'join' while it waits for another
+    // task's download. A StremThru add's task is list-only: it downloads the
+    // torrent for Torrents lists alone and writes no drive rows.
+    infoHash: text('info_hash'),
+    torrentId: text('torrent_id'),
+    torrentRole: text('torrent_role'),
+    listOnly: integer('list_only', { mode: 'boolean' }).notNull().default(false),
   },
   (t) => [
+    index('download_tasks_torrent_idx').on(t.torrentId, t.status),
     index('download_tasks_org_created_idx').on(t.orgId, t.createdAt),
     index('download_tasks_org_status_idx').on(t.orgId, t.status),
     index('download_tasks_org_category_idx').on(t.orgId, t.category),
@@ -510,6 +596,7 @@ export const auditEvents = sqliteTable(
   'audit_events',
   {
     id: text('id').primaryKey(),
+    eventKey: text('event_key').unique(),
     orgId: text('org_id').notNull(),
     userId: text('user_id'),
     action: text('action').notNull(), // 'upload', 'create', 'delete', 'rename', 'move', 'restore'
@@ -520,6 +607,7 @@ export const auditEvents = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     actorType: text('actor_type'),
     actorRef: text('actor_ref'),
+    actorIssuer: text('actor_issuer'),
   },
   (t) => [
     index('audit_events_org_created_idx').on(t.orgId, t.createdAt),
@@ -662,11 +750,11 @@ export const imageHostingConfigs = sqliteTable('image_hosting_configs', {
 export const imageHostings = sqliteTable(
   'image_hostings',
   {
-    id: text('id').primaryKey(), // nanoid(12)
+    id: text('id').primaryKey(), // 13-character Base62 ID
     orgId: text('org_id')
       .notNull()
       .references(() => organization.id, { onDelete: 'cascade' }),
-    token: text('token').notNull().unique(), // "ih" + 10 alphanumeric characters
+    token: text('token').notNull().unique(), // i + 11 random Base62 characters
     path: text('path').notNull(), // virtual path e.g. "blog/2026/04/shot.png"
     storageId: text('storage_id')
       .notNull()
@@ -687,5 +775,159 @@ export const imageHostings = sqliteTable(
     index('image_hostings_org_created_idx').on(t.orgId, t.createdAt),
     index('image_hostings_page_idx').on(t.orgId, t.status, t.purgedAt, t.createdAt, t.id),
     index('image_hostings_token_idx').on(t.token),
+  ],
+)
+
+// torrents — one row per torrent on the instance (ADR 0019)
+export const torrents = sqliteTable(
+  'torrents',
+  {
+    id: text('id').primaryKey(),
+    infoHash: text('info_hash').notNull().unique(), // lowercase hex v1 infoHash
+    storageId: text('storage_id')
+      .notNull()
+      .references(() => storages.id),
+    name: text('name').notNull(),
+    totalSize: integer('total_size').notNull(),
+    fileCount: integer('file_count').notNull(),
+    private: integer('private', { mode: 'boolean' }).notNull().default(false),
+    status: text('status').notNull(), // downloading | verifying | ready | invalid | evicting
+    verified: text('verified'), // full | sampled, set when verification passes
+    sourceTaskId: text('source_task_id'),
+    sourceDownloaderId: text('source_downloader_id'),
+    lastAccessedAt: integer('last_accessed_at', { mode: 'timestamp_ms' }).notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [
+    index('torrents_status_accessed_idx').on(t.status, t.lastAccessedAt),
+    index('torrents_storage_idx').on(t.storageId),
+  ],
+)
+
+// torrent_files — one row per entry of a torrent as its first download uploaded
+// it (ADR 0019): its files, the scraper's sidecars, and the
+// folders the scraper placed files in. Padding files get none.
+export const torrentFiles = sqliteTable(
+  'torrent_files',
+  {
+    id: text('id').primaryKey(),
+    torrentId: text('torrent_id')
+      .notNull()
+      .references(() => torrents.id, { onDelete: 'cascade' }),
+    kind: text('kind').notNull(), // file | sidecar | folder
+    fileIdx: integer('file_idx'), // file: position in the info dictionary
+    path: text('path'), // file: path inside the torrent
+    layoutPath: text('layout_path').notNull(), // where the first download put it, relative to the task folder
+    size: integer('size').notNull().default(0),
+    mime: text('mime').notNull().default(''),
+    storageId: text('storage_id').notNull(),
+    objectKey: text('object_key'), // bt/<infoHash>/<id>; null for folders
+    media: text('media', { mode: 'json' }).$type<Record<string, unknown>>(), // the file metadata `media` object, sidecars named by torrent_files ids
+    uploadedAt: integer('uploaded_at', { mode: 'timestamp_ms' }), // set when the download completes the object
+  },
+  (t) => [
+    uniqueIndex('torrent_files_torrent_idx_uniq').on(t.torrentId, t.fileIdx),
+    index('torrent_files_torrent_layout_idx').on(t.torrentId, t.layoutPath),
+    uniqueIndex('torrent_files_storage_object_uniq').on(t.storageId, t.objectKey),
+  ],
+)
+
+// torrent_stream_chunks — whole pieces of a downloading torrent that its filling
+// downloader uploaded ahead of the files, verified against the info dictionary,
+// so players stream it before it is ready (ADR 0022). Each
+// object holds the torrent's concatenated bytes of pieces
+// [first_piece, first_piece + piece_count).
+export const torrentStreamChunks = sqliteTable(
+  'torrent_stream_chunks',
+  {
+    id: text('id').primaryKey(),
+    torrentId: text('torrent_id')
+      .notNull()
+      .references(() => torrents.id, { onDelete: 'cascade' }),
+    firstPiece: integer('first_piece').notNull(),
+    pieceCount: integer('piece_count').notNull(),
+    objectKey: text('object_key').notNull(), // bt/<infoHash>/stream/<first_piece>-<piece_count>
+    size: integer('size').notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [uniqueIndex('torrent_stream_chunks_torrent_first_uniq').on(t.torrentId, t.firstPiece)],
+)
+
+// torrent_stream_wants — the pieces players are waiting for or reading from, so
+// the filling downloader uploads the pieces from there on first (§14). A want
+// older than a couple of minutes is stale.
+export const torrentStreamWants = sqliteTable(
+  'torrent_stream_wants',
+  {
+    id: text('id').primaryKey(),
+    torrentId: text('torrent_id')
+      .notNull()
+      .references(() => torrents.id, { onDelete: 'cascade' }),
+    piece: integer('piece').notNull(),
+    wantedAt: integer('wanted_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [uniqueIndex('torrent_stream_wants_torrent_piece_uniq').on(t.torrentId, t.piece)],
+)
+
+// workspace_torrents — one row per torrent a workspace holds, which is its
+// Torrents list (ADR 0020). `status` and `error` record only
+// whether the entry itself failed; the status the list shows is derived from
+// the torrent and the tasks.
+export const workspaceTorrents = sqliteTable(
+  'workspace_torrents',
+  {
+    id: text('id').primaryKey(), // also the item id StremThru clients see
+    orgId: text('org_id')
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' }),
+    torrentId: text('torrent_id').references(() => torrents.id, { onDelete: 'cascade' }),
+    infoHash: text('info_hash'), // known at submit for a magnet, once metadata is reported for a torrent URL
+    source: text('source').notNull(), // download | stremthru
+    sourceUri: text('source_uri').notNull(),
+    displayName: text('display_name'), // shown before metadata, such as a magnet's dn
+    taskId: text('task_id'), // the download task the entry started; null when the torrent was on the instance
+    status: text('status').notNull(), // active | failed
+    error: text('error'),
+    createdByActorType: text('created_by_actor_type').notNull(),
+    createdByActorRef: text('created_by_actor_ref').notNull(),
+    createdByActorIssuer: text('created_by_actor_issuer'),
+    lastPlayedAt: integer('last_played_at', { mode: 'timestamp_ms' }), // drives expiry of stremthru entries
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('workspace_torrents_org_torrent_uniq').on(t.orgId, t.torrentId),
+    index('workspace_torrents_org_created_idx').on(t.orgId, t.createdAt, t.id),
+    // One entry per torrent in a workspace, also before the torrent reaches the
+    // instance (entries without an infoHash yet are not constrained).
+    uniqueIndex('workspace_torrents_org_hash_uniq').on(t.orgId, t.infoHash),
+    index('workspace_torrents_torrent_idx').on(t.torrentId),
+    index('workspace_torrents_task_idx').on(t.taskId),
+    index('workspace_torrents_source_played_idx').on(t.source, t.lastPlayedAt),
+  ],
+)
+
+// stremthru_links — the playback link last issued to a user for a torrent file in
+// a workspace, so a regenerated link is the same one (and charged once to that
+// workspace) while it has time left
+export const stremthruLinks = sqliteTable(
+  'stremthru_links',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' }),
+    torrentFileId: text('torrent_file_id')
+      .notNull()
+      .references(() => torrentFiles.id, { onDelete: 'cascade' }),
+    url: text('url').notNull(),
+    expiresAt: integer('expires_at', { mode: 'timestamp_ms' }).notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('stremthru_links_user_org_file_uniq').on(t.userId, t.orgId, t.torrentFileId),
+    index('stremthru_links_expires_idx').on(t.expiresAt),
   ],
 )

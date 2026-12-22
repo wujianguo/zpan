@@ -12,6 +12,7 @@
 
 import { DirType } from '@shared/constants'
 import type {
+  ActorProfile,
   CompleteObjectUploadInput,
   ConflictStrategy,
   CreateMatterInput,
@@ -20,13 +21,27 @@ import type {
   TransferMatterInput,
 } from '@shared/schemas'
 import type { ObjectUploadInstructions } from '@shared/types'
+import { hasMediaImages, metadataWithoutImages, remapMediaImages } from '../domain/media-metadata'
+import { isTorrentKey } from '../domain/torrents'
 import { buildObjectKey, fileExt } from '../lib/path-template'
+import { resolveActorProfiles } from './audit-actors'
 import type { Deps } from './deps'
 import { assertFolderNotUsedByDownload, ensureDownloadFolderPath } from './downloads/download-folders'
-import { assertTaskUploadAllowed } from './downloads/downloads'
+import { assertTaskUploadAllowed } from './downloads/task-upload-guard'
 import {
+  chargedStorageId,
+  duplicateMatterObject,
+  isTorrentReference,
+  releaseMatterObject,
+  releaseMatterObjects,
+} from './matter-objects'
+import { findMissingParentFolder } from './parent-folder'
+import {
+  type ActorIdentity,
   type AppError,
+  actorIdentityKey,
   badRequest,
+  type DownloadTaskRecord,
   forbidden,
   insufficientCredits,
   type Matter,
@@ -46,6 +61,13 @@ import {
 } from './ports'
 import { StorageQuotaExceededError, withStorageUsageReservation } from './storage-usage'
 import { confirmDownloadTraffic, meterDownloadTraffic, reverseDownloadTraffic } from './store/traffic-metering'
+import {
+  type FillPlacement,
+  markFillObjectUploaded,
+  placeFillFile,
+  recordFillFile,
+  recordFillFolder,
+} from './torrents/fill-upload'
 import { createTrafficEventId } from './transfer-activity'
 
 export { ObjectUploadSessionError } from './ports'
@@ -61,13 +83,14 @@ export interface CopyObjectInput {
 // upload token acts on behalf of the task creator but is logged as the
 // downloader and is constrained to its authorized target folder.
 export type ObjectActor =
-  | { kind: 'user'; userId: string }
+  | { kind: 'user'; userId: string; identity?: ActorIdentity }
   | {
       kind: 'download-task-upload'
       downloaderId: string
       taskId: string
       targetFolder: string
       createdByUserId: string
+      identity?: ActorIdentity
     }
 
 // The user id used to build object keys (whose owner is the task creator for
@@ -79,6 +102,13 @@ function ownerUserId(actor: ObjectActor): string {
 // The id recorded in the matter/activity log.
 function actorLogId(actor: ObjectActor): string {
   return actor.kind === 'download-task-upload' ? `downloader:${actor.downloaderId}` : actor.userId
+}
+
+function creatorIdentity(actor: ObjectActor): ActorIdentity {
+  if (actor.identity) return actor.identity
+  return actor.kind === 'download-task-upload'
+    ? { type: 'device', ref: actor.downloaderId, issuer: null }
+    : { type: 'user', ref: actor.userId, issuer: null }
 }
 
 const ROLE_LEVELS: Record<string, number> = { owner: 3, admin: 3, editor: 2, viewer: 1, member: 1 }
@@ -104,7 +134,7 @@ function normalizeMatterPath(path: string): string {
     .join('/')
 }
 
-function isWithinDownloadTarget(parent: string, targetFolder: string): boolean {
+export function isWithinDownloadTarget(parent: string, targetFolder: string): boolean {
   const normalizedParent = normalizeMatterPath(parent)
   const normalizedTarget = normalizeMatterPath(targetFolder)
   if (!normalizedTarget) return true
@@ -122,7 +152,7 @@ export async function listObjects(
   params: {
     orgId: string
     userId: string
-    fixedOrgId?: string | null
+    boundOrgId?: string | null
     orgOverride?: string
     filters: MatterListFilters
   },
@@ -131,7 +161,7 @@ export async function listObjects(
   // Optional org override so pickers (e.g. cross-space transfer) can browse
   // folders of another space the user has access to.
   if (params.orgOverride && params.orgOverride !== orgId) {
-    if (params.fixedOrgId) return { ok: false, error: forbidden() }
+    if (params.boundOrgId) return { ok: false, error: forbidden() }
     if (!(await deps.org.canReadOrg(params.userId, params.orgOverride))) {
       return { ok: false, error: forbidden() }
     }
@@ -150,24 +180,32 @@ export async function listObjects(
 const SINGLE_UPLOAD_MAX_BYTES = 64 * 1024 * 1024 // 64 MiB
 const DEFAULT_MULTIPART_PART_SIZE_BYTES = 64 * 1024 * 1024 // 64 MiB
 const MAX_UPLOAD_PARTS = 10_000
-const MAX_OBJECT_BYTES = 5 * 1024 * 1024 * 1024 * 1024 // 5 TiB
+export const MAX_OBJECT_BYTES = 5 * 1024 * 1024 * 1024 * 1024 // 5 TiB
 export const UPLOAD_PRESIGNED_URL_TTL_SECONDS = 15 * 60
 
 export type CreateObjectOutcome =
   | { ok: true; matter: Matter }
   | { ok: true; matter: Matter; upload: ObjectUploadInstructions }
+  | { ok: false; capacityRequired: { requestedBytes: number } }
   | { ok: false; error: AppError }
 
 export async function createObject(
-  deps: Pick<Deps, 'matter' | 'storages' | 's3' | 'objectUploadSessions' | 'downloaders' | 'downloadTasks'>,
+  deps: Pick<
+    Deps,
+    'matter' | 'storages' | 's3' | 'objectUploadSessions' | 'downloaders' | 'downloadTasks' | 'quota' | 'torrents'
+  >,
   params: { orgId: string; actor: ObjectActor; input: CreateMatterInput },
 ): Promise<CreateObjectOutcome> {
   const { orgId, actor, input } = params
+  const createdBy = creatorIdentity(actor)
   const { name, type, dirtype, onConflict } = input
   let { parent } = input
   const isFolder = dirtype !== DirType.FILE
   const size = input.size ?? 0
 
+  // A task filling a torrent stores its files under bt/ (ADR 0019).
+  let task: DownloadTaskRecord | null = null
+  let fill: FillPlacement | null = null
   if (actor.kind === 'download-task-upload') {
     if (input.storageId) {
       return { ok: false, error: forbidden('Storage selection is not allowed for task uploads') }
@@ -175,11 +213,15 @@ export async function createObject(
     if (!isWithinDownloadTarget(parent, actor.targetFolder)) {
       return { ok: false, error: forbidden('Target folder is outside task authorization') }
     }
-    await assertTaskUploadAllowed(deps as Deps, { taskId: actor.taskId, downloaderId: actor.downloaderId })
+    task = await assertTaskUploadAllowed(deps as Deps, { taskId: actor.taskId, downloaderId: actor.downloaderId })
     parent = await ensureDownloadFolderPath(deps, {
       orgId,
       folderPath: parent,
+      createdBy,
     })
+  } else {
+    const missingParent = await findMissingParentFolder(deps, { orgId, parent })
+    if (missingParent) return { ok: false, error: missingParent }
   }
 
   // Reject oversize before creating anything, so no orphan draft is left behind.
@@ -187,9 +229,22 @@ export async function createObject(
     return { ok: false, error: badRequest('File exceeds the 5 TiB maximum', 'FILE_TOO_LARGE') }
   }
 
+  const conflictPlan = isFolder
+    ? null
+    : await deps.matter.planConflictResolution(orgId, parent, name, onConflict ?? 'fail', { isFolder: false })
+
+  if (task && conflictPlan) {
+    fill = await placeFillFile(deps, task, {
+      torrentPath: input.torrentPath,
+      size,
+      parent,
+      name: conflictPlan.finalName,
+    })
+  }
+
   let storage: StorageRecord
   try {
-    storage = await deps.storages.select(input.storageId)
+    storage = fill ? fill.storage : await deps.storages.select(input.storageId)
   } catch (error) {
     if (error instanceof Error && error.message === 'No available storage') {
       return {
@@ -200,7 +255,16 @@ export async function createObject(
     throw error
   }
 
-  const objectKey = isFolder ? '' : buildObjectKey({ uid: ownerUserId(actor), orgId, rawExt: fileExt(name) })
+  if (!isFolder) {
+    const requestedBytes = Math.max(0, size - (conflictPlan?.toTrash?.size ?? 0))
+    if (!(await deps.quota.hasQuotaForBytes(orgId, requestedBytes))) {
+      return { ok: false, capacityRequired: { requestedBytes } }
+    }
+  }
+
+  const objectKey = isFolder
+    ? ''
+    : (fill?.objectKey ?? buildObjectKey({ uid: ownerUserId(actor), orgId, rawExt: fileExt(name) }))
 
   const matter = await deps.matter.create({
     orgId,
@@ -212,10 +276,18 @@ export async function createObject(
     object: objectKey,
     storageId: storage.id,
     status: isFolder ? 'active' : 'draft',
+    createdByActorType: createdBy.type,
+    createdByActorRef: createdBy.ref,
+    createdByActorIssuer: createdBy.issuer,
+    createdByTaskId: actor.kind === 'download-task-upload' ? actor.taskId : null,
     onConflict,
   })
 
-  if (isFolder) return { ok: true, matter }
+  if (isFolder) {
+    if (task) await recordFillFolder(deps, task, matter)
+    return { ok: true, matter }
+  }
+  if (task && fill) await recordFillFile(deps, task, fill, matter)
 
   const upload = await prepareUpload(deps, {
     orgId,
@@ -230,10 +302,43 @@ export async function createObject(
   return { ok: true, matter, upload }
 }
 
+export function matterCreatorIdentity(matter: Matter): ActorIdentity | null {
+  if (!matter.createdByActorType || !matter.createdByActorRef) return null
+  return {
+    type: matter.createdByActorType as ActorIdentity['type'],
+    ref: matter.createdByActorRef,
+    issuer: matter.createdByActorIssuer ?? null,
+  }
+}
+
+export type GetObjectCreatorOutcome = { ok: true; creator: ActorProfile } | { ok: false; error: AppError }
+
+export async function getObjectCreator(
+  deps: Pick<Deps, 'matter' | 'auditActorDirectory' | 'agentInfo'>,
+  params: { orgId: string; objectId: string },
+): Promise<GetObjectCreatorOutcome> {
+  const matter = await deps.matter.get(params.objectId, params.orgId)
+  if (!matter || matter.trashedAt != null) return { ok: false, error: notFound() }
+  const identity = matterCreatorIdentity(matter)
+  if (!identity) return { ok: false, error: notFound() }
+  const profiles = await resolveActorProfiles(deps, [identity])
+  const profile = profiles.get(actorIdentityKey(identity))
+  if (!profile) return { ok: false, error: notFound() }
+  return {
+    ok: true,
+    creator: {
+      ...identity,
+      name: profile.name,
+      image: profile.image,
+      ...(profile.profileUrl !== undefined ? { profileUrl: profile.profileUrl } : {}),
+    },
+  }
+}
+
 // Decides the S3 mechanism, presigns every URL up front, and records the upload
 // session. The chosen onConflict is stored on the session so completion can apply
 // a deferred 'replace' (createMatter keeps the incumbent until bytes land).
-async function prepareUpload(
+export async function prepareUpload(
   deps: Pick<Deps, 's3' | 'objectUploadSessions'>,
   params: {
     orgId: string
@@ -265,6 +370,8 @@ async function prepareUpload(
         url: await deps.s3.presignUpload(storage, storageKey, contentType, UPLOAD_PRESIGNED_URL_TTL_SECONDS),
         expiresAt: presignedExpiresAt,
         headers,
+        offset: 0,
+        length: size,
       },
     ]
   } else {
@@ -285,6 +392,8 @@ async function prepareUpload(
         url: await deps.s3.presignUploadPart(storage, storageKey, mpId, i + 1, UPLOAD_PRESIGNED_URL_TTL_SECONDS),
         expiresAt: presignedExpiresAt,
         headers: {},
+        offset: i * partSize,
+        length: Math.min(partSize, size - i * partSize),
       })),
     )
   }
@@ -310,14 +419,47 @@ async function prepareUpload(
     requiredHeaders: uploadId == null ? headers : {},
     urls: parts.map((part) => part.url),
     parts,
+    workflow: uploadWorkflow(params.objectId, record.id),
   }
 }
 
-function signedUploadHeaders(contentType?: string): Record<string, string> {
+function uploadWorkflow(objectId: string, sessionId: string): ObjectUploadInstructions['workflow'] {
+  const sessionPath = `/api/objects/${objectId}/uploads/${sessionId}`
+  return {
+    version: '1',
+    upload: {
+      method: 'PUT',
+      urlField: 'parts[].url',
+      headersField: 'parts[].headers',
+      fileOffsetField: 'parts[].offset',
+      contentLengthField: 'parts[].length',
+      etagHeader: 'ETag',
+    },
+    complete: {
+      operationId: 'completeObjectUpload',
+      method: 'POST',
+      path: `${sessionPath}/completions`,
+      partsBodyField: 'parts',
+    },
+    rePresign: {
+      operationId: 'presignObjectUploadParts',
+      method: 'POST',
+      path: `${sessionPath}/parts`,
+      partNumbersBodyField: 'partNumbers',
+    },
+    abort: {
+      operationId: 'abortObjectUpload',
+      method: 'DELETE',
+      path: sessionPath,
+    },
+  }
+}
+
+export function signedUploadHeaders(contentType?: string): Record<string, string> {
   return contentType ? { 'content-type': contentType } : {}
 }
 
-function uploadPartCount(size: number, partSize: number): number {
+export function uploadPartCount(size: number, partSize: number): number {
   if (partSize <= 0) return 1
   return Math.max(1, Math.ceil(size / partSize))
 }
@@ -326,7 +468,7 @@ function normalizeETag(etag: string): string {
   return etag.trim().replace(/^"+|"+$/g, '')
 }
 
-function validateCompletionParts(
+export function validateCompletionParts(
   parts: CompleteObjectUploadInput['parts'],
   requiredPartCount: number,
 ): Array<{ partNumber: number; etag: string }> {
@@ -408,6 +550,8 @@ export async function presignUploadSessionParts(
         ),
         expiresAt: presignedExpiresAt,
         headers,
+        offset: 0,
+        length: matter.size ?? 0,
       })),
     )
     return {
@@ -433,6 +577,8 @@ export async function presignUploadSessionParts(
       ),
       expiresAt: presignedExpiresAt,
       headers: {},
+      offset: (partNumber - 1) * record.partSize,
+      length: Math.min(record.partSize, (matter.size ?? 0) - (partNumber - 1) * record.partSize),
     })),
   )
   return {
@@ -457,7 +603,7 @@ export type CompleteUploadOutcome =
 export async function completeUpload(
   deps: Pick<
     Deps,
-    'matter' | 'storages' | 's3' | 'objectUploadSessions' | 'quota' | 'storageUsage' | 'audit' | 'share'
+    'matter' | 'storages' | 's3' | 'objectUploadSessions' | 'quota' | 'storageUsage' | 'audit' | 'share' | 'torrents'
   >,
   params: {
     orgId: string
@@ -531,6 +677,8 @@ export async function completeUpload(
   if (record.uploadId == null) {
     await deps.objectUploadSessions.setStatus(record.id, 'completed')
   }
+  // A fill task's upload landed under bt/: its torrent entry is uploaded.
+  await markFillObjectUploaded(deps, { storageId: storage.id, objectKey: record.storageKey, size: head.size })
   return { ok: true, matter }
 }
 
@@ -660,7 +808,8 @@ export async function getObject(
 // ─── Trash listing / detail ─────────────────────────────────────────────────
 
 // Lists trashed objects, ROOTS ONLY (a trashed folder shows one entry, not its
-// cascade-marked subtree). Paginated over the root set.
+// cascade-marked subtree; an item trashed before its folder is its own entry).
+// Paginated over the root set.
 export async function listTrashedObjects(
   deps: Pick<Deps, 'matter'>,
   params: {
@@ -707,6 +856,10 @@ export async function updateObject(
   const { name, parent, onConflict } = params.input
   const existing = await deps.matter.get(params.objectId, params.orgId)
   if (!existing) return { ok: false, error: notFound() }
+  if (parent !== undefined && parent !== existing.parent) {
+    const missingParent = await findMissingParentFolder(deps, { orgId: params.orgId, parent })
+    if (missingParent) return { ok: false, error: missingParent }
+  }
   if ((name !== undefined && name !== existing.name) || (parent !== undefined && parent !== existing.parent)) {
     await assertFolderNotUsedByDownload(deps, { orgId: params.orgId, folder: existing })
   }
@@ -782,6 +935,47 @@ export async function authorizeTaskUploadAbort(
   return authorizeTaskUploadConfirm(deps, params)
 }
 
+// A download task's upload token removes a file its own task created: the
+// downloader's cleanup after a failed upload. The task never handed the file to
+// the user, so it is purged rather than left in their trash, where it would
+// still count against their quota. Folders stay, because another task may have
+// joined a folder this one created.
+export async function deleteTaskUploadFile(
+  deps: Pick<Deps, 'matter' | 'downloaders' | 'downloadTasks' | 'storages' | 's3' | 'storageUsage' | 'share'>,
+  params: { orgId: string; objectId: string; taskId: string; downloaderId: string },
+): Promise<TrashObjectOutcome> {
+  const { orgId, objectId } = params
+  const matter = await deps.matter.get(objectId, orgId)
+  if (!matter) return { ok: false, error: notFound() }
+  if (matter.dirtype !== DirType.FILE || matter.createdByTaskId !== params.taskId) {
+    return { ok: false, error: forbidden() }
+  }
+  await assertTaskUploadAllowed(deps as Deps, { taskId: params.taskId, downloaderId: params.downloaderId })
+  const purged = await purgeTaskFile(deps, orgId, matter)
+  return purged.ok ? { ok: true, matter } : { ok: false, error: notFound() }
+}
+
+// A canceled task's files never reached the user either, so they go the same
+// way once the task settles to canceled. Its folders stay, as above.
+export async function purgeCanceledTaskFiles(
+  deps: Pick<Deps, 'matter' | 'storages' | 's3' | 'storageUsage' | 'share'>,
+  orgId: string,
+  taskId: string,
+): Promise<void> {
+  for (const matter of await deps.matter.listActiveFilesCreatedByTask(orgId, taskId)) {
+    await purgeTaskFile(deps, orgId, matter)
+  }
+}
+
+async function purgeTaskFile(
+  deps: Pick<Deps, 'matter' | 'storages' | 's3' | 'storageUsage' | 'share'>,
+  orgId: string,
+  matter: Matter,
+): Promise<DeleteObjectOutcome> {
+  if (matter.trashedAt == null) await deps.matter.trash(orgId, matter.id)
+  return deleteObject(deps, { orgId, objectId: matter.id })
+}
+
 // ─── Permanent delete (purge) ─────────────────────────────────────────────────
 
 export type DeleteObjectOutcome =
@@ -807,12 +1001,15 @@ export type CopyObjectOutcome = { ok: true; matter: Matter } | { ok: false; erro
 
 export async function copyObject(
   deps: Pick<Deps, 'matter' | 'storages' | 's3' | 'quota' | 'storageUsage'>,
-  params: { orgId: string; userId: string; input: CopyObjectInput },
+  params: { orgId: string; userId: string; actor?: ObjectActor; input: CopyObjectInput },
 ): Promise<CopyObjectOutcome> {
   const { orgId, userId, input } = params
+  const identity = params.actor ? creatorIdentity(params.actor) : { type: 'user' as const, ref: userId, issuer: null }
   const { copyFrom, parent, onConflict } = input
   const source = await deps.matter.get(copyFrom, orgId)
   if (!source || source.trashedAt != null) return { ok: false, error: notFound() }
+  const missingParent = await findMissingParentFolder(deps, { orgId, parent })
+  if (missingParent) return { ok: false, error: missingParent }
 
   const sourceSize = source.size ?? 0
   const storage = source.object ? await deps.storages.get(source.storageId) : null
@@ -820,18 +1017,30 @@ export async function copyObject(
 
   const copy = await withStorageUsageReservation(
     deps,
-    { orgId, storageId: source.storageId, bytes: sourceSize },
+    { orgId, storageId: chargedStorageId(source), bytes: sourceSize },
     async (ctx) => {
       let newObject = ''
       if (source.object) {
         // storage is non-null here: a missing storage for an object-backed source
         // returns storage_not_found above.
         const objectStorage = storage as StorageRecord
-        newObject = buildObjectKey({ uid: userId, orgId, rawExt: fileExt(source.name) })
-        await deps.s3.copyObject(objectStorage, source.object, objectStorage, newObject)
-        ctx.onRollback(() => deps.s3.deleteObject(objectStorage, newObject))
+        const duplicate = await duplicateMatterObject(deps.s3, {
+          sourceStorage: objectStorage,
+          sourceKey: source.object,
+          targetStorage: objectStorage,
+          uid: userId,
+          orgId,
+          name: source.name,
+        })
+        newObject = duplicate.key
+        ctx.onRollback(() => releaseMatterObject(deps.s3, objectStorage, newObject))
       }
-      return deps.matter.copy(source, parent, newObject, { onConflict })
+      return deps.matter.copy(source, parent, newObject, {
+        onConflict,
+        createdByActorType: identity.type,
+        createdByActorRef: identity.ref,
+        createdByActorIssuer: identity.issuer,
+      })
     },
   )
   return { ok: true, matter: copy }
@@ -845,7 +1054,7 @@ export type TransferObjectOutcome = { ok: true; result: TransferObjectResult } |
 
 export async function transferObject(
   deps: Pick<Deps, 'matter' | 'storages' | 's3' | 'quota' | 'storageUsage' | 'share' | 'org' | 'downloadTasks'>,
-  params: { orgId: string; userId: string; objectId: string; input: TransferMatterInput },
+  params: { orgId: string; userId: string; actor?: ObjectActor; objectId: string; input: TransferMatterInput },
 ): Promise<TransferObjectOutcome> {
   const { orgId, userId, objectId, input } = params
   const { targetOrgId, targetParent, mode } = input
@@ -863,6 +1072,8 @@ export async function transferObject(
   if (!(await deps.org.canWriteToOrg(userId, targetOrgId))) {
     return { ok: false, error: forbidden() }
   }
+  const missingParent = await findMissingParentFolder(deps, { orgId: targetOrgId, parent: targetParent })
+  if (missingParent) return { ok: false, error: missingParent }
 
   const totalBytes = await deps.share.computeSourceBytes(source)
   if (!(await deps.share.hasQuotaForBytes(targetOrgId, totalBytes))) {
@@ -874,6 +1085,7 @@ export async function transferObject(
     currentUserId: userId,
     targetOrgId,
     targetParent,
+    createdBy: params.actor ? creatorIdentity(params.actor) : undefined,
   })
 
   // Move = copy + delete source. Only delete when every file copied — a partial
@@ -944,10 +1156,19 @@ export async function confirmUpload(
     // headroom; a final reconcile then sets usage to the exact active+trashed sum.
     const overwrites = plan.toTrash != null && opts.purgeReplaced != null
     const reserveBytes = overwrites ? Math.max(0, bytes - (plan.toTrash?.size ?? 0)) : bytes
+    // An incumbent that references a torrent was never counted in its storage,
+    // so the storage gains every byte of the new object.
+    const referencesTorrent = overwrites && !!plan.toTrash && isTorrentKey(plan.toTrash.object)
 
     return await withStorageUsageReservation(
       { quota: deps.quota, storageUsage: deps.storageUsage },
-      { orgId, storageId: existing.storageId, bytes: reserveBytes, teamQuotaEnabled: opts.teamQuotaEnabled ?? true },
+      {
+        orgId,
+        storageId: existing.storageId,
+        bytes: reserveBytes,
+        teamQuotaEnabled: opts.teamQuotaEnabled ?? true,
+        ...(referencesTorrent ? { storageBytes: bytes } : {}),
+      },
       async () => {
         // Quota reserved — now safe to execute the overwrite (if any).
         if (plan.toTrash && opts.purgeReplaced) {
@@ -1009,7 +1230,7 @@ export async function purgeRecursively(deps: PurgeDeps, orgId: string, matters: 
   }
 
   for (const { storage, keys } of keysByStorage.values()) {
-    if (storage && keys.length > 0) await deps.s3.deleteObjects(storage, keys)
+    if (storage) await releaseMatterObjects(deps.s3, storage, keys)
   }
 
   for (const m of matters) {
@@ -1077,6 +1298,7 @@ export interface SaveShareInput {
   targetOrgId: string
   targetParent: string
   teamQuotaEnabled?: boolean
+  createdBy?: ActorIdentity
 }
 
 export interface SaveShareResult {
@@ -1090,7 +1312,11 @@ export interface CopyMatterToOrgInput {
   targetOrgId: string
   targetParent: string
   teamQuotaEnabled?: boolean
+  createdBy?: ActorIdentity
 }
+
+// A matter copied into another space, keyed in a transfer by the source's id.
+type MatterCopy = { source: Matter; copy: Matter }
 
 function buildPath(parent: string, name: string): string {
   return parent ? `${parent}/${name}` : name
@@ -1105,20 +1331,28 @@ async function saveFile(
   targetOrgId: string,
   targetParent: string,
   teamQuotaEnabled = true,
+  createdBy: ActorIdentity = { type: 'user', ref: currentUserId, issuer: null },
 ): Promise<Matter> {
   const bytes = sourceMatter.size ?? 0
-  const dstKey = buildObjectKey({ uid: currentUserId, orgId: targetOrgId, rawExt: fileExt(sourceMatter.name) })
 
   return withStorageUsageReservation(
     { quota: deps.quota, storageUsage: deps.storageUsage },
-    { orgId: targetOrgId, storageId: targetStorage.id, bytes, teamQuotaEnabled },
+    {
+      orgId: targetOrgId,
+      storageId: isTorrentReference(sourceMatter.object, sourceStorage.id, targetStorage.id) ? null : targetStorage.id,
+      bytes,
+      teamQuotaEnabled,
+    },
     async (ctx) => {
-      if (sourceStorage.id === targetStorage.id) {
-        await deps.s3.copyObject(sourceStorage, sourceMatter.object, targetStorage, dstKey)
-      } else {
-        await deps.s3.streamCopy(sourceStorage, sourceMatter.object, targetStorage, dstKey)
-      }
-      ctx.onRollback(() => deps.s3.deleteObject(targetStorage, dstKey))
+      const { key: dstKey } = await duplicateMatterObject(deps.s3, {
+        sourceStorage,
+        sourceKey: sourceMatter.object,
+        targetStorage,
+        uid: currentUserId,
+        orgId: targetOrgId,
+        name: sourceMatter.name,
+      })
+      ctx.onRollback(() => releaseMatterObject(deps.s3, targetStorage, dstKey))
 
       const newMatter = await deps.matter.create({
         orgId: targetOrgId,
@@ -1131,6 +1365,10 @@ async function saveFile(
         storageId: targetStorage.id,
         status: 'active',
         onConflict: 'rename',
+        createdByActorType: createdBy.type,
+        createdByActorRef: createdBy.ref,
+        createdByActorIssuer: createdBy.issuer,
+        metadata: metadataWithoutImages(sourceMatter.metadata),
       })
 
       return newMatter
@@ -1146,7 +1384,9 @@ async function saveFolderRecursive(
   currentUserId: string,
   targetOrgId: string,
   targetParent: string,
-  teamQuotaEnabled = true,
+  teamQuotaEnabled: boolean,
+  createdBy: ActorIdentity,
+  copies: Map<string, MatterCopy>,
 ): Promise<SaveShareResult> {
   const saved: Matter[] = []
   const skipped: Array<{ name: string; reason: string }> = []
@@ -1162,8 +1402,13 @@ async function saveFolderRecursive(
     storageId: targetStorage.id,
     status: 'active',
     onConflict: 'rename',
+    createdByActorType: createdBy.type,
+    createdByActorRef: createdBy.ref,
+    createdByActorIssuer: createdBy.issuer,
+    metadata: metadataWithoutImages(sourceFolderMatter.metadata),
   })
   saved.push(rootFolder)
+  copies.set(sourceFolderMatter.id, { source: sourceFolderMatter, copy: rootFolder })
 
   const sourceRootPath = buildPath(sourceFolderMatter.parent, sourceFolderMatter.name)
   const targetRootPath = buildPath(targetParent, rootFolder.name)
@@ -1188,8 +1433,10 @@ async function saveFolderRecursive(
             targetOrgId,
             targetPath,
             teamQuotaEnabled,
+            createdBy,
           )
           saved.push(newFile)
+          copies.set(child.id, { source: child, copy: newFile })
         } catch (e) {
           skipped.push({ name: child.name, reason: (e as Error).message })
         }
@@ -1205,8 +1452,13 @@ async function saveFolderRecursive(
           storageId: targetStorage.id,
           status: 'active',
           onConflict: 'rename',
+          createdByActorType: createdBy.type,
+          createdByActorRef: createdBy.ref,
+          createdByActorIssuer: createdBy.issuer,
+          metadata: metadataWithoutImages(child.metadata),
         })
         saved.push(newFolder)
+        copies.set(child.id, { source: child, copy: newFolder })
         queue.push({
           sourcePath: buildPath(child.parent, child.name),
           targetPath: buildPath(targetPath, newFolder.name),
@@ -1222,13 +1474,16 @@ async function saveFolderRecursive(
 // target org per file; files that fail (e.g. quota) are reported in `skipped`
 // rather than failing the whole operation.
 export async function copyMatterToOrg(deps: SaveToDriveDeps, input: CopyMatterToOrgInput): Promise<SaveShareResult> {
-  const { sourceMatter, currentUserId, targetOrgId, targetParent, teamQuotaEnabled = true } = input
+  const { sourceMatter, currentUserId, targetOrgId, targetParent, teamQuotaEnabled = true, createdBy } = input
 
   const sourceStorage = await deps.storages.get(sourceMatter.storageId)
   if (!sourceStorage) throw new Error('Source storage not found')
 
   const targetStorage = await deps.storages.select()
+  const identity = createdBy ?? { type: 'user', ref: currentUserId, issuer: null }
 
+  const copies = new Map<string, MatterCopy>()
+  let result: SaveShareResult
   if (sourceMatter.dirtype === DirType.FILE) {
     const newMatter = await saveFile(
       deps,
@@ -1239,20 +1494,46 @@ export async function copyMatterToOrg(deps: SaveToDriveDeps, input: CopyMatterTo
       targetOrgId,
       targetParent,
       teamQuotaEnabled,
+      identity,
     )
-    return { saved: [newMatter], skipped: [] }
+    copies.set(sourceMatter.id, { source: sourceMatter, copy: newMatter })
+    result = { saved: [newMatter], skipped: [] }
+  } else {
+    result = await saveFolderRecursive(
+      deps,
+      sourceMatter,
+      sourceStorage,
+      targetStorage,
+      currentUserId,
+      targetOrgId,
+      targetParent,
+      teamQuotaEnabled,
+      identity,
+      copies,
+    )
   }
 
-  return saveFolderRecursive(
-    deps,
-    sourceMatter,
-    sourceStorage,
-    targetStorage,
-    currentUserId,
-    targetOrgId,
-    targetParent,
-    teamQuotaEnabled,
-  )
+  await relinkMediaImages(deps, targetOrgId, copies)
+  return result
+}
+
+// The copies carried their metadata without image references, since a sidecar
+// may be copied after the video that names it. Now that every copy exists, each
+// reference points at the copy of its image; one to an image that did not travel
+// stays out, because the original lives in another space.
+async function relinkMediaImages(
+  deps: Pick<SaveToDriveDeps, 'matter'>,
+  targetOrgId: string,
+  copies: Map<string, MatterCopy>,
+): Promise<void> {
+  for (const { source, copy } of copies.values()) {
+    const media = source.metadata?.media
+    if (!media || !hasMediaImages(media)) continue
+    const remapped = remapMediaImages(media, (imageId) => copies.get(imageId)?.copy.id)
+    if (hasMediaImages(remapped)) {
+      await deps.matter.setMediaMetadata(targetOrgId, copy.id, remapped, { onlyIfAbsent: false })
+    }
+  }
 }
 
 export async function saveShareToDrive(deps: SaveToDriveDeps, input: SaveShareInput): Promise<SaveShareResult> {

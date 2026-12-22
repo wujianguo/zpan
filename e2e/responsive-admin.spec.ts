@@ -1,5 +1,5 @@
-import { expect, test } from '@playwright/test'
-import { signInAsAdmin } from './helpers'
+import { expect, type Page, test } from '@playwright/test'
+import { pairAndApprove, signInAsAdmin, unbindCurrentCloudBinding } from './helpers'
 
 // ---------------------------------------------------------------------------
 // Admin sidebar
@@ -95,4 +95,69 @@ test.describe('Admin users page responsive', () => {
     await expect(table.locator('th', { hasText: /quota/i })).not.toBeVisible()
     await expect(table.locator('th', { hasText: /created/i })).not.toBeVisible()
   })
+})
+
+// ---------------------------------------------------------------------------
+// Admin form drawers
+// ---------------------------------------------------------------------------
+// Everything a drawer shows sits inside it, and no footer label is clipped.
+async function expectDrawerFits(page: Page) {
+  const drawer = page.locator('[data-slot="sheet-content"]')
+  await expect(drawer).toBeVisible()
+  // Wait for the slide-in to finish before measuring.
+  await expect.poll(() => drawer.evaluate((el) => el.getAnimations().length)).toBe(0)
+  const overflow = await drawer.evaluate((el) => {
+    const edge = el.getBoundingClientRect()
+    const out: string[] = []
+    for (const node of el.querySelectorAll<HTMLElement>('*')) {
+      const box = node.getBoundingClientRect()
+      // Radix form controls add an aria-hidden, transparent input beside the control; nobody sees it.
+      if (box.width === 0 || node.closest('.sr-only') || node.matches('input[aria-hidden="true"]')) continue
+      if (box.left < edge.left - 1 || box.right > edge.right + 1) {
+        out.push(`${node.tagName.toLowerCase()} "${node.textContent?.trim().slice(0, 30)}" ${box.left}-${box.right}`)
+      }
+    }
+    for (const button of el.querySelectorAll<HTMLElement>('[data-slot="sheet-footer"] button')) {
+      if (button.scrollWidth > button.clientWidth + 1) out.push(`clipped "${button.textContent?.trim()}"`)
+    }
+    return { edge: `${edge.left}-${edge.right}`, out }
+  })
+  expect(overflow.out, `drawer ${overflow.edge}`).toEqual([])
+}
+
+test.describe('Admin form drawers on a phone', () => {
+  test.afterAll(async () => {
+    await unbindCurrentCloudBinding()
+  })
+
+  for (const width of [375, 390]) {
+    test(`mobile: the branding drawer fits ${width} px [spec: branding/drawer-small-screen] @mobile`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 812 })
+      await signInAsAdmin(page)
+      await pairAndApprove(page)
+      await page.goto('/admin/settings')
+      const brandingRow = page.locator('[data-settings-row]').filter({ hasText: 'Upload the assets users will see' })
+      await brandingRow.getByRole('button', { name: 'Edit' }).click()
+      await expect(page.getByRole('heading', { name: 'Style' })).toBeVisible()
+      await expectDrawerFits(page)
+    })
+
+    test(`mobile: the image custom-domain provider drawer fits ${width} px [spec: image-hosting-config/drawer-small-screen] @mobile`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 812 })
+      await signInAsAdmin(page)
+      await pairAndApprove(page)
+      await page.goto('/admin/settings')
+      const providerRow = page.locator('[data-settings-row]', {
+        has: page.getByText('Image custom-domain provider', { exact: true }),
+      })
+      await providerRow.getByRole('button', { name: 'Edit' }).click()
+      // Cloudflare for SaaS is the provider an unconfigured drawer opens with.
+      await expect(page.getByRole('link', { name: /Create preconfigured Cloudflare token/ })).toBeVisible()
+      await expectDrawerFits(page)
+    })
+  }
 })

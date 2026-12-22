@@ -46,9 +46,11 @@ export interface QuotaRepo {
   refundTraffic(orgId: string, bytes: number, now?: Date): Promise<void>
   incrementUsageIfEffectiveQuotaAllows(
     orgId: string,
-    storageId: string,
+    storageId: string | null,
     bytes: number,
     teamQuotaEnabled?: boolean,
     now?: Date,
+    // Bytes added to the storage, when they differ from `bytes`.
+    storageBytes?: number,
   ): Promise<boolean>
 }

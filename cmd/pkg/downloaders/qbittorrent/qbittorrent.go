@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/autobrr/go-qbittorrent"
@@ -33,28 +33,44 @@ func New(cfg downloader.Config) (downloader.Downloader, error) {
 		URL:        cfg.QBittorrent.URL,
 		Username:   cfg.QBittorrent.Username,
 		Password:   cfg.QBittorrent.Password,
+		APIKey:     cfg.QBittorrent.APIKey,
 		Dir:        cfg.DownloadDir,
 		StateDir:   cfg.StateDir,
 		ListenPort: cfg.BTListenPort,
 		RetainSeed: cfg.SeedEnabled,
-		BtTrackers: cfg.Aria2.BtTrackers,
+		Trackers:   core.TrackerSource{List: cfg.BTTrackers, URL: cfg.BTTrackerListURL},
 		Managed:    !cfg.QBittorrent.Configured && (cfg.Engine == "" || cfg.Engine == "auto" || cfg.Engine == "qbittorrent"),
 		GeoIP:      cfg.GeoIP,
+		export:     &exportSupport{},
 	}, nil
 }
 
 type QBittorrent struct {
-	URL        string
-	Username   string
-	Password   string
+	URL      string
+	Username string
+	Password string
+	// APIKey authenticates with a WebUI API key (Authorization: Bearer) in
+	// place of the username and password.
+	APIKey     string
 	Dir        string
 	StateDir   string
 	ListenPort int
 	RetainSeed bool
-	BtTrackers string
+	Trackers   core.TrackerSource
 	Managed    bool
 	GeoIP      geoip.Resolver
 	cmd        *exec.Cmd
+	// export remembers whether the Web API has torrents/export; nil probes
+	// every time.
+	export *exportSupport
+}
+
+// torrents/export arrived in Web API 2.8.14 (qBittorrent 4.5.0).
+var exportMinVersion = [3]int{2, 8, 14}
+
+type exportSupport struct {
+	mu        sync.Mutex
+	known, ok bool
 }
 
 func (q QBittorrent) Name() string {
@@ -115,7 +131,7 @@ func (q QBittorrent) startArgs(path string) ([]string, error) {
 	args := []string{}
 	if q.StateDir != "" {
 		profileDir := filepath.Join(q.StateDir, "qbittorrent")
-		trackers := core.BTTrackers(q.BtTrackers)
+		trackers := q.Trackers.Trackers()
 		if err := writeQBittorrentManagedConfig(profileDir, q.Dir, webURL.Port, listenPortString(q.ListenPort), trackers); err != nil {
 			return nil, err
 		}
@@ -127,7 +143,7 @@ func (q QBittorrent) startArgs(path string) ([]string, error) {
 	return args, nil
 }
 
-func writeQBittorrentManagedConfig(profileDir string, downloadDir string, webUIPort string, listenPort string, trackers string) error {
+func writeQBittorrentManagedConfig(profileDir string, downloadDir string, webUIPort string, listenPort string, trackers []string) error {
 	configDir := filepath.Join(profileDir, "qBittorrent", "config")
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		return err
@@ -148,7 +164,7 @@ WebUI\AuthSubnetWhitelist=127.0.0.1
 WebUI\AuthSubnetWhitelistEnabled=true
 WebUI\LocalHostAuth=false
 WebUI\Port=%s
-`, listenPort, filepath.ToSlash(downloadDir), strings.ReplaceAll(core.BTTrackersForQBittorrent(trackers), "|", `\n`), webUIPort)
+`, listenPort, filepath.ToSlash(downloadDir), strings.Join(trackers, `\n`), webUIPort)
 	return os.WriteFile(filepath.Join(configDir, "qBittorrent.conf"), []byte(config), 0o600)
 }
 
@@ -159,24 +175,33 @@ func listenPortString(port int) string {
 	return fmt.Sprint(port)
 }
 
+// Check asks the Web API for the app version with the configured credentials,
+// so a qBittorrent with WebUI authentication answers instead of 403.
 func (q QBittorrent) Check(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(q.URL, "/")+"/api/v2/app/version", nil)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	// One attempt: a health check must fail fast, not retry a 403.
+	qbt, err := q.connect(ctx, 1)
+	// Only auth/login can fail here. qBittorrent 5 answers a wrong password with
+	// 401, which the library reports as an unexpected status.
+	if errors.Is(err, qbittorrent.ErrBadCredentials) || errors.Is(err, qbittorrent.ErrIPBanned) ||
+		errors.Is(err, qbittorrent.ErrUnexpectedStatus) {
+		return fmt.Errorf("%w: qbittorrent refused the login; check downloader.qbittorrent.username and password: %v",
+			downloader.ErrEngineRejectedCredentials, err)
+	}
 	if err != nil {
 		return err
 	}
-	res, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	version, err := qbt.GetAppVersionCtx(ctx)
 	if err != nil {
+		if q.APIKey == "" && q.Username == "" && q.Password == "" {
+			// The library reports a 403 without credentials as a failed re-login.
+			return fmt.Errorf("qbittorrent web api check failed without credentials; "+
+				"if WebUI authentication is on, set downloader.qbittorrent.api_key or username and password: %w", err)
+		}
 		return err
 	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fmt.Errorf("qbittorrent web api returned %s", res.Status)
-	}
-	version, err := io.ReadAll(io.LimitReader(res.Body, 256))
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(string(version)) == "" {
+	if strings.TrimSpace(version) == "" {
 		return errors.New("qbittorrent web api did not return a version")
 	}
 	return nil
@@ -277,11 +302,20 @@ func (q QBittorrent) InspectTask(ctx context.Context, task downloader.DownloadTa
 }
 
 func (q QBittorrent) login(ctx context.Context) (*qbittorrent.Client, error) {
+	return q.connect(ctx, 0)
+}
+
+// connect builds a client and signs in. An API key skips auth/login; no
+// credentials at all suits a qBittorrent without WebUI authentication.
+// retryAttempts 0 keeps the library default.
+func (q QBittorrent) connect(ctx context.Context, retryAttempts int) (*qbittorrent.Client, error) {
 	qbt := qbittorrent.NewClient(qbittorrent.Config{
-		Host:     q.URL,
-		Username: q.Username,
-		Password: q.Password,
-		Timeout:  10,
+		Host:          q.URL,
+		Username:      q.Username,
+		Password:      q.Password,
+		APIKey:        q.APIKey,
+		Timeout:       10,
+		RetryAttempts: retryAttempts,
 	})
 	if err := qbt.LoginCtx(ctx); err != nil {
 		return nil, err
@@ -329,6 +363,185 @@ func (q QBittorrent) Download(ctx context.Context, task downloader.DownloadTask,
 	return q.resultFromTorrent(ctx, qbt, task, taskDir, torrent)
 }
 
+// TorrentMetadata exports the task's .torrent file from qBittorrent, which
+// answers only once the metadata is resolved. A finished download that
+// qBittorrent no longer holds is read from the copy kept beside it.
+func (q QBittorrent) TorrentMetadata(ctx context.Context, task downloader.DownloadTask) ([]byte, error) {
+	taskDir := filepath.Join(q.Dir, task.ID)
+	qbt, err := q.login(ctx)
+	if err != nil {
+		return nil, err
+	}
+	torrent, ok, err := q.findTask(ctx, qbt, task)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return core.ReadMetadata(taskDir, "")
+	}
+	if strings.EqualFold(string(torrent.State), string(qbittorrent.TorrentStateMetaDl)) || torrent.State == "forcedMetaDL" {
+		return nil, downloader.ErrTorrentMetadataPending
+	}
+	data, err := qbt.ExportTorrentCtx(ctx, torrent.Hash)
+	if exportPending(err) {
+		return nil, downloader.ErrTorrentMetadataPending
+	}
+	if err != nil {
+		// Not found here means a Web API without torrents/export, since the
+		// torrent itself was just found.
+		return nil, fmt.Errorf("export torrent metadata: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, downloader.ErrTorrentMetadataPending
+	}
+	return data, nil
+}
+
+// AdoptTorrent takes over a torrent the streaming engine downloaded in full
+// (ADR 0022): it is added from its .torrent file at the task
+// folder that holds its files, with hash checking skipped because every piece
+// was verified on the way in, and under the task's tracking tag, so seeding,
+// its limits and its removal are managed here like any task of this engine.
+func (q QBittorrent) AdoptTorrent(ctx context.Context, task downloader.DownloadTask, metadata []byte) (*downloader.Seed, error) {
+	taskDir := filepath.Join(q.Dir, task.ID)
+	qbt, err := q.login(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tag := qbittorrentTrackingTag(task.ID)
+	torrent, ok, err := q.findTask(ctx, qbt, task)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		options := q.qbittorrentAddOptions(task, taskDir, tag)
+		options["skip_checking"] = "true"
+		options["contentLayout"] = string(qbittorrent.ContentLayoutOriginal)
+		delete(options, "rename")
+		if _, err := qbt.AddTorrentFromMemoryCtx(ctx, metadata, options); err != nil {
+			return nil, fmt.Errorf("add torrent to qBittorrent: %w", err)
+		}
+		if torrent, err = waitForTag(ctx, qbt, tag); err != nil {
+			return nil, err
+		}
+	}
+	return &downloader.Seed{
+		Engine:   "qbittorrent",
+		ID:       torrent.Hash,
+		InfoHash: torrent.Hash,
+		Path:     taskDir,
+		Snapshot: q.seedSnapshot(torrent.Hash),
+		Cleanup:  q.cleanupSeed(torrent.Hash, taskDir),
+	}, nil
+}
+
+// waitForTag waits for a torrent just added under the tag to show up.
+func waitForTag(ctx context.Context, qbt *qbittorrent.Client, tag string) (qbittorrent.Torrent, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		torrents, err := qbt.GetTorrentsCtx(ctx, qbittorrent.TorrentFilterOptions{Tag: tag})
+		if err == nil && len(torrents) > 0 {
+			return torrents[0], nil
+		}
+		select {
+		case <-ctx.Done():
+			return qbittorrent.Torrent{}, fmt.Errorf("qBittorrent did not list the adopted torrent: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// PrepareTorrentStream switches the task's torrent to sequential download with
+// each file's first and last pieces first, so the pieces a player reads from the
+// start arrive early (ADR 0022). qBittorrent's Web API only
+// toggles both, so each is toggled only while it is off.
+func (q QBittorrent) PrepareTorrentStream(ctx context.Context, task downloader.DownloadTask) error {
+	qbt, err := q.login(ctx)
+	if err != nil {
+		return err
+	}
+	torrent, ok, err := q.findTask(ctx, qbt, task)
+	if err != nil || !ok {
+		return err
+	}
+	if !torrent.SequentialDownload {
+		if err := qbt.ToggleTorrentSequentialDownloadCtx(ctx, []string{torrent.Hash}); err != nil {
+			return fmt.Errorf("toggle sequential download: %w", err)
+		}
+	}
+	if !torrent.FirstLastPiecePrio {
+		if err := qbt.ToggleFirstLastPiecePrioCtx(ctx, []string{torrent.Hash}); err != nil {
+			return fmt.Errorf("toggle first and last piece priority: %w", err)
+		}
+	}
+	return nil
+}
+
+// exportPending is qBittorrent's 409 for a torrent whose metadata it has not
+// downloaded yet. The client reports the status only in the message.
+func exportPending(err error) bool {
+	return err != nil && errors.Is(err, qbittorrent.ErrUnexpectedStatus) && strings.Contains(err.Error(), "status code: 409")
+}
+
+// CanExportTorrentMetadata reports whether the Web API has torrents/export, so
+// the downloader advertises the fill capability only when it can fill torrents. A
+// failed probe is not remembered.
+func (q QBittorrent) CanExportTorrentMetadata(ctx context.Context) bool {
+	if q.export != nil {
+		q.export.mu.Lock()
+		defer q.export.mu.Unlock()
+		if q.export.known {
+			return q.export.ok
+		}
+	}
+	qbt, err := q.login(ctx)
+	if err != nil {
+		return false
+	}
+	version, err := qbt.GetWebAPIVersionCtx(ctx)
+	if err != nil {
+		return false
+	}
+	ok := webAPIVersionAtLeast(version, exportMinVersion)
+	if q.export != nil {
+		q.export.known, q.export.ok = true, ok
+	}
+	return ok
+}
+
+func webAPIVersionAtLeast(version string, min [3]int) bool {
+	parts := strings.SplitN(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(version), "v")), ".", 3)
+	for i := range 3 {
+		value := 0
+		if i < len(parts) {
+			digits := parts[i]
+			if cut := strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }); cut >= 0 {
+				digits = digits[:cut]
+			}
+			n, err := strconv.Atoi(digits)
+			if err != nil {
+				return false
+			}
+			value = n
+		}
+		if value != min[i] {
+			return value > min[i]
+		}
+	}
+	return true
+}
+
+// keepMetadata saves the .torrent file beside the download before qBittorrent
+// forgets the torrent, so a cache upload can still register it.
+func keepMetadata(ctx context.Context, qbt *qbittorrent.Client, taskDir string, hash string) {
+	if data, err := qbt.ExportTorrentCtx(ctx, hash); err == nil && len(data) > 0 {
+		_ = core.SaveMetadata(taskDir, data)
+	}
+}
+
 func (q QBittorrent) resultFromTorrent(
 	ctx context.Context,
 	qbt *qbittorrent.Client,
@@ -351,6 +564,7 @@ func (q QBittorrent) resultFromTorrent(
 		}
 		return result, nil
 	}
+	keepMetadata(ctx, qbt, taskDir, torrent.Hash)
 	_ = qbt.DeleteTorrentsCtx(ctx, []string{torrent.Hash}, false)
 	return result, nil
 }
@@ -450,7 +664,7 @@ func (q QBittorrent) qbittorrentAddOptions(task downloader.DownloadTask, taskDir
 	if name := core.RequestedOutputName(task); name != "" {
 		options["rename"] = name
 	}
-	if trackers := core.BTTrackersForQBittorrent(core.BTTrackers(q.BtTrackers)); trackers != "" {
+	if trackers := core.BTTrackersForQBittorrent(q.Trackers.Trackers()); trackers != "" {
 		options["trackers"] = trackers
 	}
 	return options
@@ -461,7 +675,7 @@ func qbittorrentTrackingTag(taskID string) string {
 }
 
 func torrentHasTag(tags string, want string) bool {
-	for _, tag := range strings.Split(tags, ",") {
+	for tag := range strings.SplitSeq(tags, ",") {
 		if strings.TrimSpace(tag) == want {
 			return true
 		}
@@ -638,15 +852,12 @@ func qbittorrentTrackers(ctx context.Context, qbt *qbittorrent.Client, torrent q
 	}
 	out := make([]downloader.Tracker, 0, min(len(trackers), 20))
 	for _, tracker := range trackers {
-		peers := int64(tracker.NumPeers)
-		seeds := int64(tracker.NumSeeds)
-		leechers := int64(tracker.NumLeechers)
 		out = append(out, downloader.Tracker{
 			URL:      tracker.Url,
 			Status:   fmt.Sprint(tracker.Status),
-			Peers:    &peers,
-			Seeds:    &seeds,
-			Leechers: &leechers,
+			Peers:    trackerCount(tracker.NumPeers),
+			Seeds:    trackerCount(tracker.NumSeeds),
+			Leechers: trackerCount(tracker.NumLeechers),
 			Message:  tracker.Message,
 		})
 		if len(out) >= 20 {
@@ -654,6 +865,16 @@ func qbittorrentTrackers(ctx context.Context, qbt *qbittorrent.Client, torrent q
 		}
 	}
 	return out
+}
+
+// trackerCount is a tracker's count, or nil for the -1 qBittorrent reports
+// while it has not heard from the tracker.
+func trackerCount(value int) *int64 {
+	if value < 0 {
+		return nil
+	}
+	count := int64(value)
+	return &count
 }
 
 func qbittorrentPeers(ctx context.Context, qbt *qbittorrent.Client, hash string, geoIP geoip.Resolver) []downloader.Peer {

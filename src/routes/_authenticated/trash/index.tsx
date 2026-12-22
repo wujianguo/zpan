@@ -1,9 +1,11 @@
+import type { StorageObject } from '@shared/types'
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { createFileRoute } from '@tanstack/react-router'
 import { Trash2 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
+import { LoadErrorAlert } from '@/components/errors/load-error-alert'
 import { NameConflictDialog } from '@/components/files/dialogs/name-conflict-dialog'
 import { OperationProgress, type OperationProgressState } from '@/components/files/dialogs/operation-progress'
 import { useConflictResolver, withConflictRetry } from '@/components/files/hooks/use-conflict-resolver'
@@ -23,6 +25,7 @@ import { useInfiniteScroll } from '@/hooks/useInfiniteScroll'
 import { useServerEventSubscription } from '@/hooks/useServerEvents'
 import { listTrash, purgeTrashObject, restoreObject } from '@/lib/api'
 import { runSequentialOperation } from '@/lib/sequential-operation'
+import { outermostTrashEntryIds } from '@/lib/trash-purge'
 
 export const Route = createFileRoute('/_authenticated/trash/')({
   component: TrashPage,
@@ -31,7 +34,7 @@ export const Route = createFileRoute('/_authenticated/trash/')({
 const QUERY_KEY = ['objects', 'trashed']
 const PAGE_SIZE = 20
 
-function TrashPage() {
+export function TrashPage() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -147,7 +150,9 @@ function TrashPage() {
 
   const deleteMutation = useMutation({
     mutationFn: async (ids: string[]) => {
-      await runTrashPageOperation(t('trash.deletePermanently'), ids, (id) => purgeTrashObject(id))
+      const selected = new Set(ids)
+      const targets = outermostTrashEntryIds(items.filter((item) => selected.has(item.id)))
+      await runTrashPageOperation(t('trash.deletePermanently'), targets, (id) => purgeTrashObject(id))
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
@@ -166,14 +171,14 @@ function TrashPage() {
     // Trash lists roots only, so emptying = looping DELETE over every root (each
     // does the recursive subtree purge backend-side). Paginate to collect them all.
     mutationFn: async () => {
-      const allIds: string[] = []
+      const entries: StorageObject[] = []
       let pageToken: string | undefined
       do {
         const res = await listTrash({ pageToken, pageSize: 100 })
-        allIds.push(...res.items.map((item) => item.id))
+        entries.push(...res.items)
         pageToken = res.nextPageToken ?? undefined
       } while (pageToken)
-      await runTrashPageOperation(t('trash.empty'), allIds, (id) => purgeTrashObject(id))
+      await runTrashPageOperation(t('trash.empty'), outermostTrashEntryIds(entries), (id) => purgeTrashObject(id))
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
@@ -254,7 +259,13 @@ function TrashPage() {
         isDeleting={deleteMutation.isPending}
       />
 
-      {items.length === 0 ? (
+      {trashQuery.isError && !trashQuery.data ? (
+        <LoadErrorAlert
+          error={trashQuery.error}
+          onRetry={() => trashQuery.refetch()}
+          retrying={trashQuery.isFetching}
+        />
+      ) : items.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-4 py-20 text-muted-foreground">
           <Trash2 className="h-16 w-16" />
           <p className="text-sm">{t('trash.placeholder')}</p>
@@ -270,10 +281,18 @@ function TrashPage() {
             onDeletePermanently={handleDeleteSingle}
           />
 
-          {trashQuery.hasNextPage && (
-            <div ref={loadMoreRef} className="py-3 text-center text-sm text-muted-foreground">
-              {trashQuery.isFetchingNextPage ? t('common.loading') : ''}
-            </div>
+          {trashQuery.isFetchNextPageError ? (
+            <LoadErrorAlert
+              error={trashQuery.error}
+              onRetry={() => trashQuery.fetchNextPage()}
+              retrying={trashQuery.isFetchingNextPage}
+            />
+          ) : (
+            trashQuery.hasNextPage && (
+              <div ref={loadMoreRef} className="py-3 text-center text-sm text-muted-foreground">
+                {trashQuery.isFetchingNextPage ? t('common.loading') : ''}
+              </div>
+            )
           )}
         </>
       )}

@@ -1,6 +1,5 @@
 import { sql } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
-import { buildStorageUsageBackfillSql } from '../../../scripts/backfill-storage-usage'
 import {
   ADMIN_STATS_METRIC_REGISTRY,
   assertMetricDimension,
@@ -8,6 +7,7 @@ import {
   metricDefinition,
 } from '../../domain/admin-stats-metrics'
 import { adminHeaders, createTestApp } from '../../test/setup.js'
+import { rebuildStorageUsageBreakdowns } from '../../test/storage-usage-backfill'
 import { createAdminStatsRepo } from './admin-stats'
 import { ADMIN_STATS_FACT_COUNTER_METRICS } from './admin-stats-counter-query'
 import { AdminStatsHourlyReader } from './admin-stats-hourly'
@@ -67,7 +67,7 @@ describe('admin hourly stats rollup', () => {
     await db.run(sql`
       UPDATE audit_events
       SET created_at = ${atSec}, metadata = '{"provider":"credential"}'
-      WHERE id = ${`event:user_register:${userId}`}
+      WHERE event_key = ${`event:user_register:${userId}`}
     `)
     await db.run(sql`UPDATE session SET created_at = ${atMs}, updated_at = ${atMs} WHERE user_id = ${userId}`)
     await db.run(sql`UPDATE organization SET created_at = ${atMs}, updated_at = ${atMs} WHERE id = ${orgId}`)
@@ -115,7 +115,7 @@ describe('admin hourly stats rollup', () => {
     await db.run(sql`
       INSERT INTO image_hostings
         (id, org_id, token, path, storage_id, storage_key, size, mime, status, access_count, created_at)
-      VALUES ('rollup-image', ${orgId}, 'ih_rollup', 'image.png', 'rollup-storage', 'image.png', 300,
+      VALUES ('rollup-image', ${orgId}, 'ImageRollup1', 'image.png', 'rollup-storage', 'image.png', 300,
         'image/png', 'active', 0, ${atMs})
     `)
     await db.run(sql`
@@ -166,9 +166,14 @@ describe('admin hourly stats rollup', () => {
         ('rollup-share-created-limited', ${orgId}, ${userId}, 'user', 'share_create', 'share', 'rollup-share-limited', 'rollup-share-limited',
           '{"kind":"direct"}', ${atSec}),
         ('rollup-job-finished-fact', ${orgId}, NULL, 'system', 'background_job_failed', 'background_job', 'rollup-job-finished', 'rollup-job-finished',
-          '{"jobType":"archive","outcome":"failed"}', ${atSec}),
-        ('event:user_register:rollup-direct-user', '', 'rollup-direct-user', 'user', 'user_register', 'user',
-          'rollup-direct-user', 'rollup-direct-user', '{"provider":"unknown"}', ${atSec})
+          '{"jobType":"archive","outcome":"failed"}', ${atSec})
+    `)
+    await db.run(sql`
+      INSERT INTO audit_events
+        (id, event_key, org_id, user_id, actor_type, action, target_type, target_id, target_name, metadata, created_at)
+      VALUES
+        ('rollupdirectregistration', 'event:user_register:rollup-direct-user', '', 'rollup-direct-user', 'user',
+          'user_register', 'user', 'rollup-direct-user', 'rollup-direct-user', '{"provider":"unknown"}', ${atSec})
     `)
     await db.run(sql`
       INSERT INTO object_upload_sessions
@@ -255,7 +260,7 @@ describe('admin hourly stats rollup', () => {
       VALUES ('rollup-webhook', 'cloud', 'webhook-event', 'order.quota_changed', 'hash', '{}', 'processed', ${atMs}, ${atMs})
     `)
 
-    await db.run(sql.raw(buildStorageUsageBackfillSql(generatedAt.getTime())))
+    await rebuildStorageUsageBreakdowns(db)
     await captureAdminStatsSnapshot(db, bucketStart, generatedAt)
     const first = await rebuildAdminStatsHour(db, bucketStart, generatedAt)
     const rows = await db.all<RollupRow>(sql`

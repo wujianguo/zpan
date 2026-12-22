@@ -5,8 +5,9 @@ import { Activity, Settings2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { AdminFormDrawer, AdminFormField, AdminFormLabel } from '@/components/admin/admin-form-drawer'
+import { AdminFormDrawer, AdminFormField, AdminSwitchField } from '@/components/admin/admin-form-drawer'
 import { AdminPageHeader } from '@/components/admin/admin-page-header'
+import { DATA_UNITS, DataAmountInput, type DataUnit } from '@/components/admin/data-amount-input'
 import { ProBadge } from '@/components/ProBadge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -19,29 +20,34 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useEntitlement } from '@/hooks/useEntitlement'
 import { deleteDownloader, listDownloaders, updateDownloader, updateDownloaderCreditBilling } from '@/lib/api'
+import { formLevelError, type ServerFieldMap, serverFieldError } from '@/lib/form-errors'
 
 export const Route = createFileRoute('/_authenticated/admin/downloaders')({
   component: AdminDownloadersPage,
 })
 
 const QUERY_KEY = ['admin', 'downloaders']
-const CREDIT_UNITS = { MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 } as const
 
-type CreditUnit = keyof typeof CREDIT_UNITS
 type CreditBillingForm = {
   enabled: boolean
   unitValue: string
-  unit: CreditUnit
+  unit: DataUnit
   credits: string
 }
 type DownloaderSettingsForm = CreditBillingForm & {
   name: string
   downloaderEnabled: boolean
+}
+
+// Saving sends the downloader update and then its credit billing. Both requests carry an
+// `enabled` field, so a rejected `enabled` cannot be placed and stays above save.
+const SERVER_FIELDS: ServerFieldMap<keyof DownloaderSettingsForm> = {
+  name: 'name',
+  unitBytes: 'unitValue',
+  creditsPerUnit: 'credits',
 }
 
 export function AdminDownloadersPage() {
@@ -81,7 +87,6 @@ export function AdminDownloadersPage() {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
       toast.success(t('admin.downloaders.settingsSaveSuccess'))
     },
-    onError: (err) => toast.error(err.message),
   })
 
   const downloaders = query.data?.items ?? []
@@ -139,9 +144,14 @@ export function AdminDownloadersPage() {
         form={settingsForm}
         open={settingsTarget !== null}
         pending={settingsMutation.isPending}
+        error={settingsMutation.error}
         hasTrafficBilling={hasTrafficBilling}
         onFormChange={setSettingsForm}
-        onOpenChange={(open) => !open && setSettingsTarget(null)}
+        onOpenChange={(open) => {
+          if (open) return
+          setSettingsTarget(null)
+          settingsMutation.reset()
+        }}
         onConfirm={() => settingsTarget && settingsMutation.mutate({ downloader: settingsTarget, form: settingsForm })}
       />
     </div>
@@ -226,6 +236,7 @@ function DownloaderSettingsDrawer({
   form,
   open,
   pending,
+  error,
   hasTrafficBilling,
   onFormChange,
   onOpenChange,
@@ -235,6 +246,7 @@ function DownloaderSettingsDrawer({
   form: DownloaderSettingsForm
   open: boolean
   pending: boolean
+  error: Error | null
   hasTrafficBilling: boolean
   onFormChange: (form: DownloaderSettingsForm) => void
   onOpenChange: (open: boolean) => void
@@ -245,21 +257,24 @@ function DownloaderSettingsDrawer({
   const validBilling = Number(form.unitValue) >= 1 && Number(form.credits) >= 1
   const canSave = validName && (!hasTrafficBilling || !form.enabled || validBilling)
   const billingFieldsDisabled = !hasTrafficBilling || !form.enabled
+  const fieldError = serverFieldError(error, SERVER_FIELDS)
+  const errorFor = (field: keyof DownloaderSettingsForm) =>
+    fieldError?.field === field ? fieldError.message : undefined
 
   return (
     <AdminFormDrawer
       open={open}
       onOpenChange={onOpenChange}
-      onOpenAutoFocus={(event) => event.preventDefault()}
       title={t('admin.downloaders.settingsTitle')}
       description={t('admin.downloaders.settingsDescription', { hostname: downloader?.hostname ?? '' })}
-      bodyClassName="space-y-4"
+      bodyClassName="grid auto-rows-min content-start gap-4"
       formProps={{
         onSubmit: (event) => {
           event.preventDefault()
           if (canSave) onConfirm()
         },
       }}
+      error={formLevelError(error, SERVER_FIELDS)}
       footer={
         <>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={pending}>
@@ -271,99 +286,82 @@ function DownloaderSettingsDrawer({
         </>
       }
     >
-      <section className="space-y-3">
-        <div className="flex items-start justify-between gap-4 rounded-md border bg-background p-3">
-          <div className="min-w-0">
-            <AdminFormLabel htmlFor="downloaderEnabled" help={t('admin.downloaders.enabledHint')}>
-              {t('admin.downloaders.enabled')}
-            </AdminFormLabel>
-          </div>
-          <Switch
-            id="downloaderEnabled"
-            className="mt-0.5"
-            checked={form.downloaderEnabled}
-            onCheckedChange={(downloaderEnabled) => onFormChange({ ...form, downloaderEnabled })}
+      <AdminSwitchField
+        id="downloaderEnabled"
+        label={t('admin.downloaders.enabled')}
+        help={t('admin.downloaders.enabledHint')}
+        checked={form.downloaderEnabled}
+        onCheckedChange={(downloaderEnabled) => onFormChange({ ...form, downloaderEnabled })}
+      />
+
+      <AdminFormField
+        id="downloaderDisplayName"
+        error={errorFor('name')}
+        label={t('admin.downloaders.displayName')}
+        required
+        help={t('admin.downloaders.displayNameHint')}
+      >
+        <Input
+          maxLength={120}
+          value={form.name}
+          placeholder={t('admin.downloaders.displayNamePlaceholder')}
+          onChange={(event) => onFormChange({ ...form, name: event.target.value })}
+        />
+      </AdminFormField>
+
+      <AdminSwitchField
+        id="remoteDownloadCreditBillingEnabled"
+        label={
+          <>
+            <span>{t('admin.downloaders.billingEnabled')}</span>
+            <ProBadge className="px-1.5 py-0 text-[10px] leading-4" />
+          </>
+        }
+        help={t('admin.downloaders.billingEnabledHint')}
+        description={hasTrafficBilling ? undefined : t('admin.downloaders.billingBusinessOnly')}
+        disabled={!hasTrafficBilling}
+        checked={form.enabled}
+        onCheckedChange={(enabled) => onFormChange({ ...form, enabled: hasTrafficBilling && enabled })}
+      />
+
+      <AdminFormField
+        id="remoteDownloadCreditUnitValue"
+        error={errorFor('unitValue')}
+        label={t('admin.downloaders.billingUnit')}
+        required={hasTrafficBilling && form.enabled}
+      >
+        <div>
+          <DataAmountInput
+            id="remoteDownloadCreditUnitValue"
+            min={1}
+            placeholder={t('admin.downloaders.billingUnitPlaceholder')}
+            value={form.unitValue}
+            unit={form.unit}
+            disabled={billingFieldsDisabled}
+            required={hasTrafficBilling && form.enabled}
+            onValueChange={(unitValue) => onFormChange({ ...form, unitValue })}
+            onUnitChange={(unit) => onFormChange({ ...form, unit })}
           />
         </div>
+      </AdminFormField>
 
-        <AdminFormField
-          id="downloaderDisplayName"
-          label={t('admin.downloaders.displayName')}
-          required
-          help={t('admin.downloaders.displayNameHint')}
-        >
-          <Input
-            maxLength={120}
-            value={form.name}
-            placeholder={t('admin.downloaders.displayNamePlaceholder')}
-            onChange={(event) => onFormChange({ ...form, name: event.target.value })}
-          />
-        </AdminFormField>
-      </section>
-
-      <section className="space-y-3 border-t pt-3">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <AdminFormLabel
-              htmlFor="remoteDownloadCreditBillingEnabled"
-              help={t('admin.downloaders.billingEnabledHint')}
-            >
-              <span>{t('admin.downloaders.billingEnabled')}</span>
-              <ProBadge className="px-1.5 py-0 text-[10px] leading-4" />
-            </AdminFormLabel>
-            {!hasTrafficBilling && (
-              <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
-                {t('admin.downloaders.billingBusinessOnly')}
-              </p>
-            )}
-          </div>
-          <Switch
-            id="remoteDownloadCreditBillingEnabled"
-            className="mt-0.5"
-            disabled={!hasTrafficBilling}
-            checked={form.enabled}
-            onCheckedChange={(enabled) => onFormChange({ ...form, enabled: hasTrafficBilling && enabled })}
-          />
-        </div>
-
-        <div className="space-y-2.5">
-          <div className="space-y-1">
-            <AdminFormLabel htmlFor="remoteDownloadCreditUnitValue" required={hasTrafficBilling && form.enabled}>
-              {t('admin.downloaders.billingUnit')}
-            </AdminFormLabel>
-            <div className="flex items-center gap-2">
-              <DataAmountInput
-                id="remoteDownloadCreditUnitValue"
-                min={1}
-                placeholder={t('admin.downloaders.billingUnitPlaceholder')}
-                value={form.unitValue}
-                unit={form.unit}
-                disabled={billingFieldsDisabled}
-                required={hasTrafficBilling && form.enabled}
-                onValueChange={(unitValue) => onFormChange({ ...form, unitValue })}
-                onUnitChange={(unit) => onFormChange({ ...form, unit })}
-              />
-            </div>
-          </div>
-          <div className="space-y-1">
-            <AdminFormLabel htmlFor="remoteDownloadCreditPerUnit" required={hasTrafficBilling && form.enabled}>
-              {t('admin.downloaders.billingCredits')}
-            </AdminFormLabel>
-            <Input
-              id="remoteDownloadCreditPerUnit"
-              type="number"
-              min={1}
-              step={1}
-              value={form.credits}
-              placeholder={t('admin.downloaders.billingCreditsPlaceholder')}
-              disabled={billingFieldsDisabled}
-              aria-required={hasTrafficBilling && form.enabled ? true : undefined}
-              onChange={(event) => onFormChange({ ...form, credits: event.target.value })}
-              className="w-48"
-            />
-          </div>
-        </div>
-      </section>
+      <AdminFormField
+        id="remoteDownloadCreditPerUnit"
+        error={errorFor('credits')}
+        label={t('admin.downloaders.billingCredits')}
+        required={hasTrafficBilling && form.enabled}
+      >
+        <Input
+          type="number"
+          min={1}
+          step={1}
+          value={form.credits}
+          placeholder={t('admin.downloaders.billingCreditsPlaceholder')}
+          disabled={billingFieldsDisabled}
+          onChange={(event) => onFormChange({ ...form, credits: event.target.value })}
+          className="w-48"
+        />
+      </AdminFormField>
     </AdminFormDrawer>
   )
 }
@@ -426,7 +424,7 @@ function settingsFormFromDownloader(downloader: Downloader): DownloaderSettingsF
     name: downloader.name,
     downloaderEnabled: downloader.enabled,
     enabled: downloader.remoteDownloadCreditBillingEnabled,
-    unitValue: String(Math.max(1, downloader.remoteDownloadCreditUnitBytes / CREDIT_UNITS[unit])),
+    unitValue: String(Math.max(1, downloader.remoteDownloadCreditUnitBytes / DATA_UNITS[unit])),
     unit,
     credits: String(downloader.remoteDownloadCreditPerUnit),
   }
@@ -435,62 +433,13 @@ function settingsFormFromDownloader(downloader: Downloader): DownloaderSettingsF
 function billingPayload(form: CreditBillingForm) {
   return {
     enabled: form.enabled,
-    unitBytes: Math.max(1, Math.floor(Number(form.unitValue))) * CREDIT_UNITS[form.unit],
+    unitBytes: Math.max(1, Math.floor(Number(form.unitValue))) * DATA_UNITS[form.unit],
     creditsPerUnit: Math.max(1, Math.floor(Number(form.credits))),
   }
 }
 
-function bytesToCreditUnit(bytes: number): CreditUnit {
-  if (bytes >= CREDIT_UNITS.TB && bytes % CREDIT_UNITS.TB === 0) return 'TB'
-  if (bytes >= CREDIT_UNITS.GB && bytes % CREDIT_UNITS.GB === 0) return 'GB'
+function bytesToCreditUnit(bytes: number): DataUnit {
+  if (bytes >= DATA_UNITS.TB && bytes % DATA_UNITS.TB === 0) return 'TB'
+  if (bytes >= DATA_UNITS.GB && bytes % DATA_UNITS.GB === 0) return 'GB'
   return 'MB'
-}
-
-function DataAmountInput({
-  id,
-  value,
-  unit,
-  min,
-  placeholder,
-  disabled,
-  required,
-  onValueChange,
-  onUnitChange,
-}: {
-  id: string
-  value: string
-  unit: CreditUnit
-  min: number
-  placeholder?: string
-  disabled?: boolean
-  required?: boolean
-  onValueChange: (value: string) => void
-  onUnitChange: (unit: CreditUnit) => void
-}) {
-  return (
-    <div className="flex h-9 w-48 items-center overflow-hidden rounded-md border border-input bg-transparent shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 has-disabled:pointer-events-none has-disabled:opacity-50 dark:bg-input/30">
-      <Input
-        id={id}
-        type="number"
-        min={min}
-        step={1}
-        value={value}
-        placeholder={placeholder}
-        disabled={disabled}
-        aria-required={required ? true : undefined}
-        onChange={(event) => onValueChange(event.target.value)}
-        className="h-8 flex-1 rounded-none border-0 bg-transparent shadow-none focus-visible:ring-0"
-      />
-      <Select value={unit} disabled={disabled} onValueChange={(nextUnit) => onUnitChange(nextUnit as CreditUnit)}>
-        <SelectTrigger className="h-8 w-20 rounded-none border-0 border-l bg-transparent px-2 shadow-none focus-visible:ring-0">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="MB">MB</SelectItem>
-          <SelectItem value="GB">GB</SelectItem>
-          <SelectItem value="TB">TB</SelectItem>
-        </SelectContent>
-      </Select>
-    </div>
-  )
 }

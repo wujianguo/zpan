@@ -1,4 +1,9 @@
 import { z } from 'zod'
+import { opaqueIdSchema } from './id'
+import { objectNameSchema } from './object-name'
+
+export type { ActorAttribution, ActorIdentity, ActorProfile, ActorType } from './actors'
+export { actorAttributionSchema, actorIdentitySchema, actorProfileSchema, actorTypeSchema } from './actors'
 
 export {
   adminAnalyticsGrowthSchema,
@@ -10,47 +15,16 @@ export {
   adminOverviewSchema,
 } from './admin-analytics'
 export type {
-  AgentApiKey,
-  AgentApiKeyCreated,
-  AgentApiKeyCreateInput,
-  AgentApiKeyList,
-  AgentApiKeyRotateInput,
-  AgentApiKeyShortcutInput,
-  AgentApiKeyStatus,
-  AgentGrantableScope,
-} from './agent-api-keys'
+  AdminTorrent,
+  ReplaceTorrentSettingsInput,
+  TorrentSettings,
+} from './admin-torrents'
 export {
-  agentApiKeyCreatedSchema,
-  agentApiKeyCreateSchema,
-  agentApiKeyListSchema,
-  agentApiKeyRotateSchema,
-  agentApiKeySchema,
-  agentApiKeyShortcutOptions,
-  agentApiKeyShortcutSchema,
-  agentApiKeyStatusSchema,
-  agentGrantableScopeSchema,
-  agentScopeLabels,
-} from './agent-api-keys'
-export type {
-  AgentOAuthConsentContext,
-  AgentOAuthConsentContextRequest,
-  AgentOAuthConsentResult,
-  AgentOAuthConsentSubmit,
-  AgentOAuthGrant,
-  AgentOAuthGrantList,
-  AgentOAuthGrantStatus,
-} from './agent-oauth-grants'
-export {
-  agentOAuthConsentContextRequestSchema,
-  agentOAuthConsentContextSchema,
-  agentOAuthConsentResultSchema,
-  agentOAuthConsentSubmitSchema,
-  agentOAuthGrantDTO,
-  agentOAuthGrantListSchema,
-  agentOAuthGrantSchema,
-  agentOAuthGrantStatusSchema,
-} from './agent-oauth-grants'
-
+  ADMIN_TORRENT_STATUSES,
+  adminTorrentSchema,
+  replaceTorrentSettingsSchema,
+  torrentSettingsSchema,
+} from './admin-torrents'
 export type {
   AnnouncementInput,
   AnnouncementStatus,
@@ -68,20 +42,25 @@ export { listAdminAuditQuerySchema } from './audit'
 export type {
   ArchiveCompressJobRequest,
   ArchiveExtractJobRequest,
+  BackgroundJobRequest,
   BackgroundJobStatusInput,
   BackgroundJobTypeInput,
   CreateBackgroundJobRequest,
   ListBackgroundJobsQuery,
+  MediaLibraryScanJobRequest,
 } from './background-jobs'
 export {
   archiveCompressJobRequestSchema,
   archiveExtractJobRequestSchema,
+  backgroundJobRequestSchema,
   backgroundJobStatusSchema,
   backgroundJobTypeSchema,
   createBackgroundJobRequestSchema,
   listBackgroundJobsQuerySchema,
+  mediaLibraryScanJobRequestSchema,
 } from './background-jobs'
 export type {
+  CapacityPurchaseResult,
   CheckoutInput,
   CloudCreditBalanceResponse,
   CloudCreditBucket,
@@ -101,8 +80,12 @@ export type {
   GiftCardStatus,
   RedeemGiftCardInput,
   RedeemGiftCardResponse,
+  X402PaymentRequired,
 } from './cloud-store'
 export {
+  capacityPurchaseDeliveredResultSchema,
+  capacityPurchasePendingResultSchema,
+  capacityPurchaseResultSchema,
   checkoutInputSchema,
   cloudCreditBalanceResponseSchema,
   cloudCreditBucketSchema,
@@ -123,6 +106,7 @@ export {
   giftCardStatusSchema,
   redeemGiftCardInputSchema,
   redeemGiftCardResponseSchema,
+  x402PaymentRequiredSchema,
 } from './cloud-store'
 export type {
   CompleteObjectUploadInput,
@@ -130,11 +114,15 @@ export type {
   CreateDownloadTaskInput,
   DownloaderHeartbeatInput,
   DownloaderHeartbeatResult,
+  DownloaderHubMessage,
+  DownloadProgressReport,
   DownloadTaskActionInput,
   DownloadTaskEvent,
   DownloadTaskListItem,
+  DownloadTaskLive,
   DownloadTaskRuntime,
   DownloadTaskSchema,
+  DownloadViewerMessage,
   ListDownloadTasksQuery,
   PresignObjectUploadPartsInput,
   UpdateDownloaderCreditBillingInput,
@@ -146,6 +134,7 @@ export {
   createDownloaderResponseSchema,
   createDownloaderSchema,
   createDownloadTaskSchema,
+  DOWNLOAD_PROGRESS_KINDS,
   downloaderEngineSchema,
   downloaderHeartbeatResponseSchema,
   downloaderHeartbeatResultSchema,
@@ -153,6 +142,7 @@ export {
   downloaderListSchema,
   downloaderSchema,
   downloaderStatusSchema,
+  downloadProgressReportSchema,
   downloadSourceTypeSchema,
   downloadTaskActionInputSchema,
   downloadTaskActionSchema,
@@ -161,6 +151,7 @@ export {
   downloadTaskListItemRuntimeSchema,
   downloadTaskListItemSchema,
   downloadTaskListPageSchema,
+  downloadTaskLiveSchema,
   downloadTaskPageSchema,
   downloadTaskRuntimeSchema,
   downloadTaskSchema,
@@ -183,8 +174,69 @@ export {
   errorInfoSchema,
   errorResponseSchema,
 } from './errors'
+export { base62IdSchema, imageTokenSchema, opaqueIdSchema, opaqueTokenSchema, shareTokenSchema } from './id'
+export type { InviteCode, InviteCodeListItem } from './invite-code'
+export { inviteCodeListItemSchema, inviteCodeRedeemerSchema, inviteCodeSchema } from './invite-code'
+export type {
+  EpisodeMediaMetadata,
+  MatterMetadata,
+  MediaMetadata,
+  MovieMediaMetadata,
+  TvShowMediaMetadata,
+} from './matter-metadata'
+export {
+  episodeMediaMetadataSchema,
+  MATTER_METADATA_MAX_BYTES,
+  matterMetadataSchema,
+  mediaMetadataSchema,
+  movieMediaMetadataSchema,
+  tvShowMediaMetadataSchema,
+} from './matter-metadata'
+export type {
+  CreateMediaLibraryRequest,
+  MediaInfo,
+  MediaLibrary,
+  MediaLibraryFeed,
+  MediaLibraryFeedItem,
+  TmdbRef,
+} from './media-library'
+export {
+  createMediaLibraryRequestSchema,
+  MEDIA_LIBRARY_FEED_VERSION,
+  mediaInfoSchema,
+  mediaLibraryFeedItemSchema,
+  mediaLibraryFeedMediaSchema,
+  mediaLibraryFeedSchema,
+  mediaLibrarySchema,
+  tmdbRefSchema,
+} from './media-library'
 export type { ListNotificationsQuery } from './notification'
 export { listNotificationsQuerySchema } from './notification'
+export type { WorkspaceAuthorizationDetail } from './oauth-authorization'
+export { parseWorkspaceAuthorizationDetails, workspaceAuthorizationDetailSchema } from './oauth-authorization'
+export type {
+  OAuthConsentContext,
+  OAuthConsentContextRequest,
+  OAuthConsentResult,
+  OAuthConsentSubmit,
+  OAuthGrant,
+  OAuthGrantList,
+  OAuthGrantStatus,
+  OAuthWorkspaceSelection,
+} from './oauth-grants'
+export {
+  oauthConsentContextRequestSchema,
+  oauthConsentContextSchema,
+  oauthConsentResultSchema,
+  oauthConsentSubmitSchema,
+  oauthGrantDTO,
+  oauthGrantListSchema,
+  oauthGrantSchema,
+  oauthGrantStatusSchema,
+  oauthWorkspaceSelectionSchema,
+} from './oauth-grants'
+export type { OAuthGrantScope, OAuthResourceScope } from './oauth-resource'
+export { oauthGrantScopeSchema, oauthResourceScopeSchema } from './oauth-resource'
 export type { CursorPage, CursorPageQuery, Page, PageQuery } from './pagination'
 export { cursorPageQuerySchema, cursorPageSchema, pageQuerySchema, pageSchema } from './pagination'
 export type { PublicProfile, PublicProfileShare, PublicUser } from './profile'
@@ -213,6 +265,7 @@ export type {
   EmailSettings,
   ImageDomainDnsRecord,
   ImageDomainProviderResponse,
+  ImageDomainProviderSaveResult,
   ImageDomainSettings,
   SiteBranding,
   SiteCaptchaSettings,
@@ -241,8 +294,10 @@ export {
   httpEmailSettingsSchema,
   imageDomainDnsRecordSchema,
   imageDomainProviderResponseSchema,
+  imageDomainProviderSaveResultSchema,
   imageDomainProviderStatusSchema,
   imageDomainSettingsSchema,
+  isPublicOrigin,
   manualImageDomainSettingsSchema,
   publicAuthProviderSchema,
   publicCaptchaSchema,
@@ -277,6 +332,13 @@ export {
   replaceStorageSchema,
   updateStorageEgressBillingSchema,
 } from './storage'
+export type { TorrentStreamState, TorrentVerifyJobRequest } from './torrents'
+export {
+  torrentInfoSchema,
+  torrentStreamChunkSchema,
+  torrentStreamStateSchema,
+  torrentVerifyJobRequestSchema,
+} from './torrents'
 
 export const signInSchema = z.object({
   email: z.string().email(),
@@ -292,22 +354,38 @@ export const signUpSchema = z.object({
 export const conflictStrategySchema = z.enum(['fail', 'rename', 'replace'])
 export type ConflictStrategy = z.infer<typeof conflictStrategySchema>
 
+const matterParentPathSchema = z
+  .string()
+  .describe('Slash-delimited parent folder path relative to the workspace root; use an empty string for the root.')
+
 export const createMatterSchema = z.object({
-  name: z.string().min(1),
+  name: objectNameSchema,
   type: z.string().min(1).optional(),
   size: z.number().int().min(0).optional(),
-  parent: z.string().default(''),
+  parent: matterParentPathSchema.default(''),
   dirtype: z.number().int().default(0),
   onConflict: conflictStrategySchema.optional(),
-  storageId: z.string().min(1).optional(),
+  storageId: opaqueIdSchema
+    .describe(
+      'Only site administrators may set this field; omit it to let ZPan automatically select an available storage.',
+    )
+    .optional(),
+  torrentPath: z
+    .string()
+    .min(1)
+    .max(4096)
+    .describe(
+      "A download task's upload token only: the file's path inside the torrent the task downloads, slash-separated. A file of the torrent is stored once on the instance under the torrent; scraping may give it another name here.",
+    )
+    .optional(),
 })
 
 export type CreateMatterInput = z.infer<typeof createMatterSchema>
 
 export const updateMatterSchema = z.object({
   action: z.literal('update').optional().default('update'),
-  name: z.string().min(1).optional(),
-  parent: z.string().optional(),
+  name: objectNameSchema.optional(),
+  parent: matterParentPathSchema.optional(),
   onConflict: conflictStrategySchema.optional(),
 })
 
@@ -318,13 +396,44 @@ export const presignedObjectUploadPartSchema = z.object({
   url: z.string(),
   expiresAt: z.string(),
   headers: z.record(z.string(), z.string()),
+  offset: z.number().int().min(0),
+  length: z.number().int().min(0),
+})
+
+export const objectUploadWorkflowSchema = z.object({
+  version: z.literal('1'),
+  upload: z.object({
+    method: z.literal('PUT'),
+    urlField: z.literal('parts[].url'),
+    headersField: z.literal('parts[].headers'),
+    fileOffsetField: z.literal('parts[].offset'),
+    contentLengthField: z.literal('parts[].length'),
+    etagHeader: z.literal('ETag'),
+  }),
+  complete: z.object({
+    operationId: z.literal('completeObjectUpload'),
+    method: z.literal('POST'),
+    path: z.string(),
+    partsBodyField: z.literal('parts'),
+  }),
+  rePresign: z.object({
+    operationId: z.literal('presignObjectUploadParts'),
+    method: z.literal('POST'),
+    path: z.string(),
+    partNumbersBodyField: z.literal('partNumbers'),
+  }),
+  abort: z.object({
+    operationId: z.literal('abortObjectUpload'),
+    method: z.literal('DELETE'),
+    path: z.string(),
+  }),
 })
 
 // The upload instructions returned by POST /objects for a file draft. File bytes
 // still go directly to presigned S3 URLs; the server exposes stable part
 // identities so automation never infers part numbers from URL positions.
 export const objectUploadInstructionsSchema = z.object({
-  sessionId: z.string(),
+  sessionId: opaqueIdSchema,
   uploadId: z.string().nullable(),
   mode: z.enum(['single', 'multipart']),
   partSize: z.number().int(),
@@ -334,6 +443,7 @@ export const objectUploadInstructionsSchema = z.object({
   requiredHeaders: z.record(z.string(), z.string()),
   urls: z.array(z.string()),
   parts: z.array(presignedObjectUploadPartSchema),
+  workflow: objectUploadWorkflowSchema,
 })
 
 export const presignObjectUploadPartsResponseSchema = z.object({
@@ -348,7 +458,7 @@ export const presignObjectUploadPartsResponseSchema = z.object({
 
 // PATCH /api/objects/:id — partial update of a live object (rename / move).
 export const patchMatterSchema = z.object({
-  name: z.string().min(1).optional(),
+  name: objectNameSchema.optional(),
   parent: z.string().optional(),
   onConflict: conflictStrategySchema.optional(),
 })
@@ -379,7 +489,7 @@ export const copyObjectBodySchema = z.object({
 export type CopyObjectBodyInput = z.infer<typeof copyObjectBodySchema>
 
 export const transferMatterSchema = z.object({
-  targetOrgId: z.string().min(1),
+  targetOrgId: opaqueIdSchema,
   targetParent: z.string().default(''),
   mode: z.enum(['copy', 'move']),
 })
@@ -440,3 +550,23 @@ export const listIhostImagesSchema = z.object({
 export const PUBLIC_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
 export type PublicImageMime = (typeof PUBLIC_IMAGE_MIMES)[number]
 export const MAX_PUBLIC_IMAGE_SIZE = 1 * 1024 * 1024 // 1 MiB (SDK MAX_AVATAR_BYTES)
+export type {
+  CreateWorkspaceTorrentTransferInput,
+  WorkspaceTorrent,
+  WorkspaceTorrentDetail,
+  WorkspaceTorrentFile,
+  WorkspaceTorrentFileLink,
+  WorkspaceTorrentSource,
+  WorkspaceTorrentStatus,
+  WorkspaceTorrentTransfer,
+} from './workspace-torrents'
+export {
+  createWorkspaceTorrentTransferSchema,
+  WORKSPACE_TORRENT_SOURCES,
+  WORKSPACE_TORRENT_STATUSES,
+  workspaceTorrentDetailSchema,
+  workspaceTorrentFileLinkSchema,
+  workspaceTorrentFileSchema,
+  workspaceTorrentSchema,
+  workspaceTorrentTransferSchema,
+} from './workspace-torrents'

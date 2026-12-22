@@ -42,6 +42,7 @@ import {
   type StorageRecord,
   type StorageRepo,
   type StorageUsageRepo,
+  type TorrentRepo,
 } from './ports'
 import { confirmDownloadTraffic, meterDownloadTraffic } from './store/traffic-metering'
 
@@ -108,6 +109,7 @@ function makeDeps(
     objectUploadSessions?: Partial<ObjectUploadSessionRepo>
     downloaders?: Partial<DownloaderRepo>
     downloadTasks?: Partial<DownloadTaskRepo>
+    torrents?: Partial<TorrentRepo>
   } = {},
 ) {
   const record = vi.fn(async () => {})
@@ -151,6 +153,7 @@ function makeDeps(
     licenseBinding: {} as unknown as LicenseBindingRepo,
     licensingCloud: {} as unknown as LicensingCloudGateway,
     quota: {
+      hasQuotaForBytes: async () => true,
       incrementUsageIfEffectiveQuotaAllows: async () => true,
       refundTraffic: async () => {},
       ...overrides.quota,
@@ -192,6 +195,7 @@ function makeDeps(
       ...overrides.objectUploadSessions,
     } as unknown as ObjectUploadSessionRepo,
     downloaders: { ...overrides.downloaders } as unknown as DownloaderRepo,
+    torrents: { findEntryByObject: async () => null, ...overrides.torrents } as unknown as TorrentRepo,
     downloadTasks: {
       findRecord: async () =>
         ({ id: 't1', assignedDownloaderId: 'd1', status: 'uploading' }) as unknown as DownloadTaskRecord,
@@ -242,14 +246,14 @@ describe('object usecase', () => {
       expect(list).toHaveBeenCalledWith('o2', expect.anything())
     })
 
-    it('forbids an override org when the actor is fixed to a workspace', async () => {
+    it('forbids an override org when the credential is bound to a workspace', async () => {
       const list = vi.fn()
       const canReadOrg = vi.fn()
       const { deps } = makeDeps({ matter: { list }, org: { canReadOrg } })
       const out = await listObjects(deps, {
         orgId: 'o1',
         userId: 'u1',
-        fixedOrgId: 'o1',
+        boundOrgId: 'o1',
         orgOverride: 'o2',
         filters: { parent: '', pageSize: 20 },
       })
@@ -293,6 +297,93 @@ describe('object usecase', () => {
   })
 
   describe('createObject', () => {
+    it('requires capacity before creating a draft or presigning storage', async () => {
+      const create = vi.fn()
+      const presignUpload = vi.fn()
+      const hasQuotaForBytes = vi.fn(async () => false)
+      const { deps } = makeDeps({
+        matter: { create },
+        s3: { presignUpload },
+        quota: { hasQuotaForBytes },
+      })
+
+      const out = await createObject(deps, {
+        orgId: 'o1',
+        actor: user,
+        input: { name: 'large.bin', size: 50, dirtype: DirType.FILE, parent: '' },
+      })
+
+      expect(out).toEqual({ ok: false, capacityRequired: { requestedBytes: 50 } })
+      expect(hasQuotaForBytes).toHaveBeenCalledWith('o1', 50)
+      expect(create).not.toHaveBeenCalled()
+      expect(presignUpload).not.toHaveBeenCalled()
+    })
+
+    it('checks only the net additional bytes for a replace upload', async () => {
+      const hasQuotaForBytes = vi.fn(async () => false)
+      const incumbent = file('old', { size: 40, parent: '', name: 'same.bin' })
+      const planConflictResolution = vi.fn(async () => ({ finalName: 'same.bin', toTrash: incumbent }))
+      const { deps } = makeDeps({
+        matter: { planConflictResolution },
+        quota: { hasQuotaForBytes },
+      })
+
+      const out = await createObject(deps, {
+        orgId: 'o1',
+        actor: user,
+        input: { name: 'same.bin', size: 50, dirtype: DirType.FILE, parent: '', onConflict: 'replace' },
+      })
+
+      expect(out).toEqual({ ok: false, capacityRequired: { requestedBytes: 10 } })
+      expect(planConflictResolution).toHaveBeenCalledWith('o1', '', 'same.bin', 'replace', { isFolder: false })
+      expect(hasQuotaForBytes).toHaveBeenCalledWith('o1', 10)
+    })
+
+    it('rejects a deterministic name conflict before checking quota or selecting storage', async () => {
+      const conflict = file('existing', { parent: '', name: 'same.bin' })
+      const planConflictResolution = vi.fn(async () => {
+        throw new (await import('./ports')).NameConflictError(conflict.name, conflict.id)
+      })
+      const select = vi.fn()
+      const hasQuotaForBytes = vi.fn(async () => false)
+      const { deps } = makeDeps({
+        matter: { planConflictResolution },
+        storages: { select },
+        quota: { hasQuotaForBytes },
+      })
+
+      await expect(
+        createObject(deps, {
+          orgId: 'o1',
+          actor: user,
+          input: { name: 'same.bin', size: 50, dirtype: DirType.FILE, parent: '' },
+        }),
+      ).rejects.toMatchObject({ name: 'NameConflictError', conflictingId: 'existing' })
+      expect(hasQuotaForBytes).not.toHaveBeenCalled()
+      expect(select).not.toHaveBeenCalled()
+    })
+
+    it('rejects unavailable storage before checking quota', async () => {
+      const hasQuotaForBytes = vi.fn(async () => false)
+      const { deps } = makeDeps({
+        storages: {
+          select: async () => {
+            throw new Error('No available storage')
+          },
+        },
+        quota: { hasQuotaForBytes },
+      })
+
+      const out = await createObject(deps, {
+        orgId: 'o1',
+        actor: user,
+        input: { name: 'large.bin', size: 50, dirtype: DirType.FILE, parent: '', storageId: 'missing' },
+      })
+
+      expectError(out, 503, 'Storage is not active or has no available capacity', 'NO_STORAGE_CONFIGURED')
+      expect(hasQuotaForBytes).not.toHaveBeenCalled()
+    })
+
     it('creates a folder without presigning an upload', async () => {
       const create = vi.fn(async () => folder('f1', { name: 'My Folder' }))
       const presignUpload = vi.fn()
@@ -309,11 +400,34 @@ describe('object usecase', () => {
       expect(presignUpload).not.toHaveBeenCalled()
     })
 
+    it('persists the stable OAuth agent identity on a created object', async () => {
+      const create = vi.fn(async () => folder('agent-folder', { name: 'Agent Folder' }))
+      const { deps } = makeDeps({ matter: { create } })
+
+      await createObject(deps, {
+        orgId: 'o1',
+        actor: {
+          kind: 'user',
+          userId: 'owner-1',
+          identity: { type: 'oauth', ref: 'agent-1', issuer: 'https://realm.example.com' },
+        },
+        input: { name: 'Agent Folder', type: 'folder', dirtype: DirType.USER_FOLDER, parent: '' },
+      })
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          createdByActorType: 'oauth',
+          createdByActorRef: 'agent-1',
+          createdByActorIssuer: 'https://realm.example.com',
+        }),
+      )
+    })
+
     it('creates a small file draft and returns single-PUT upload instructions', async () => {
-      const draft = file('d1', { status: 'draft', object: 'o1/u1/key.jpg', name: 'photo.jpg', type: 'image/jpeg' })
+      const create = vi.fn(async (input: Parameters<MatterRepo['create']>[0]) => file('d1', input as Partial<Matter>))
       const presignUpload = vi.fn(async () => 'https://up')
       const { deps } = makeDeps({
-        matter: { create: async () => draft },
+        matter: { create },
         s3: { presignUpload },
       })
       const out = await createObject(deps, {
@@ -337,12 +451,15 @@ describe('object usecase', () => {
             url: 'https://up',
             expiresAt: out.upload.presignedExpiresAt,
             headers: { 'content-type': 'image/jpeg' },
+            offset: 0,
+            length: 2048,
           },
         ])
         expect(out.matter.status).toBe('draft')
+        expect(out.matter.object).toMatch(/^o1\/u1\/\d{8}\/[A-Za-z0-9]{17}\.jpg$/)
         expect(presignUpload).toHaveBeenCalledWith(
           storage,
-          expect.any(String),
+          out.matter.object,
           'image/jpeg',
           UPLOAD_PRESIGNED_URL_TTL_SECONDS,
         )
@@ -467,8 +584,22 @@ describe('object usecase', () => {
         expect(out.upload.requiredHeaders).toEqual({})
         expect(out.upload.urls).toEqual(['https://part-1', 'https://part-2'])
         expect(out.upload.parts).toEqual([
-          { partNumber: 1, url: 'https://part-1', expiresAt: out.upload.presignedExpiresAt, headers: {} },
-          { partNumber: 2, url: 'https://part-2', expiresAt: out.upload.presignedExpiresAt, headers: {} },
+          {
+            partNumber: 1,
+            url: 'https://part-1',
+            expiresAt: out.upload.presignedExpiresAt,
+            headers: {},
+            offset: 0,
+            length: multipartPartSize,
+          },
+          {
+            partNumber: 2,
+            url: 'https://part-2',
+            expiresAt: out.upload.presignedExpiresAt,
+            headers: {},
+            offset: multipartPartSize,
+            length: 1,
+          },
         ])
         expect(createMultipartUpload).toHaveBeenCalled()
         expect(presignUploadPart).toHaveBeenCalledWith(
@@ -571,8 +702,7 @@ describe('object usecase', () => {
       })
       const arg = create.mock.calls[0][0]
       expect(arg).not.toHaveProperty('userId')
-      // object key uses the creator's uid
-      expect(arg.object).toContain('o1/creator/')
+      expect(arg.object).toMatch(/^o1\/creator\/\d{8}\/[A-Za-z0-9]{17}\.txt$/)
     })
 
     it('recreates the actual upload parent and uses its canonical path', async () => {
@@ -1001,8 +1131,22 @@ describe('object usecase', () => {
       expect(out.uploadId).toBe('mp-1')
       expect(out.partCount).toBe(3)
       expect(out.parts).toEqual([
-        { partNumber: 3, url: 'https://part-3', expiresAt: out.presignedExpiresAt, headers: {} },
-        { partNumber: 1, url: 'https://part-1', expiresAt: out.presignedExpiresAt, headers: {} },
+        {
+          partNumber: 3,
+          url: 'https://part-3',
+          expiresAt: out.presignedExpiresAt,
+          headers: {},
+          offset: 200,
+          length: 50,
+        },
+        {
+          partNumber: 1,
+          url: 'https://part-1',
+          expiresAt: out.presignedExpiresAt,
+          headers: {},
+          offset: 0,
+          length: 100,
+        },
       ])
       expect(presignUploadPart).toHaveBeenCalledWith(storage, 'key/d1', 'mp-1', 3, UPLOAD_PRESIGNED_URL_TTL_SECONDS)
     })
@@ -1530,8 +1674,8 @@ describe('object usecase', () => {
 
   describe('copyObject', () => {
     it('copies a file: reserves quota, copies the S3 object, creates the matter', async () => {
-      const source = file('src', { size: 200, object: 'key/src' })
-      const copyObjectS3 = vi.fn(async () => {})
+      const source = file('src', { size: 200, object: 'legacy_/source-file-.txt' })
+      const copyObjectS3 = vi.fn(async (..._args: Parameters<S3Gateway['copyObject']>) => {})
       const increment = vi.fn(async () => true)
       const copy = vi.fn(async () => file('cp', { parent: 'Dest', name: source.name }))
       const { deps } = makeDeps({
@@ -1542,8 +1686,16 @@ describe('object usecase', () => {
       const out = await copyObject(deps, { orgId: 'o1', userId: 'u1', input: { copyFrom: 'src', parent: 'Dest' } })
       expect(out.ok).toBe(true)
       expect(increment).toHaveBeenCalledWith('o1', 'st-1', 200, true)
-      expect(copyObjectS3).toHaveBeenCalled()
-      expect(copy).toHaveBeenCalled()
+      const destinationKey = copyObjectS3.mock.calls[0]?.[3]
+      expect(source.object).toBe('legacy_/source-file-.txt')
+      expect(destinationKey).toMatch(/^o1\/u1\/\d{8}\/[A-Za-z0-9]{17}\.txt$/)
+      expect(copyObjectS3).toHaveBeenCalledWith(storage, source.object, storage, destinationKey)
+      expect(copy).toHaveBeenCalledWith(source, 'Dest', destinationKey, {
+        onConflict: undefined,
+        createdByActorType: 'user',
+        createdByActorRef: 'u1',
+        createdByActorIssuer: null,
+      })
     })
 
     it('returns not_found for a missing source', async () => {
@@ -1673,15 +1825,16 @@ describe('object usecase', () => {
     })
 
     it('copies into the target without deleting the source', async () => {
-      const source = file('m1', { status: 'active', object: 'key/m1' })
+      const source = file('m1', { status: 'active', name: 'report.pdf', object: 'legacy_/source-file-.pdf' })
       const collectForPurge = vi.fn()
+      const copyObjectS3 = vi.fn(async (..._args: Parameters<S3Gateway['copyObject']>) => {})
       const { deps } = makeDeps({
         matter: { get: async () => source, collectForPurge },
         storages: {
           get: async () => storage,
           select: async () => storage,
         },
-        s3: { copyObject: async () => {} },
+        s3: { copyObject: copyObjectS3 },
       })
       const out = await transferObject(deps, {
         orgId: 'o1',
@@ -1690,7 +1843,12 @@ describe('object usecase', () => {
         input: { targetOrgId: 'o2', targetParent: '', mode: 'copy' },
       })
       expect(out.ok).toBe(true)
-      if (out.ok) expect(out.result.sourceDeleted).toBe(false)
+      if (out.ok) {
+        expect(out.result.sourceDeleted).toBe(false)
+        expect(out.result.saved[0]?.object).toMatch(/^o2\/u1\/\d{8}\/[A-Za-z0-9]{17}\.pdf$/)
+      }
+      expect(source.object).toBe('legacy_/source-file-.pdf')
+      expect(copyObjectS3).toHaveBeenCalledWith(storage, source.object, storage, expect.stringMatching(/^o2\/u1\//))
       expect(collectForPurge).not.toHaveBeenCalled()
     })
 

@@ -218,10 +218,10 @@ describe('User entitlements API (admin)', () => {
       INSERT INTO org_quota_entitlements
         (id, org_id, resource_type, entitlement_type, source, source_id, bytes, starts_at, expires_at, status, metadata, created_at, updated_at)
       VALUES
-        ('ent-no-meta', ${orgId}, 'storage', 'grant', 'admin_grant', 'admin_grant:no-meta', 1000, ${now}, NULL, 'active', NULL, ${now}, ${now})
+        ('EntNoMetadata1', ${orgId}, 'storage', 'grant', 'admin_grant', 'admin_grant:no-meta', 1000, ${now}, NULL, 'active', NULL, ${now}, ${now})
     `)
 
-    const res = await app.request(`/api/users/${userId}/entitlements/ent-no-meta`, {
+    const res = await app.request(`/api/users/${userId}/entitlements/EntNoMetadata1`, {
       method: 'PATCH',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ note: 'first note' }),
@@ -229,7 +229,7 @@ describe('User entitlements API (admin)', () => {
 
     expect(res.status).toBe(200)
     const rows = await db.all<{ metadata: string }>(
-      sql`SELECT metadata FROM org_quota_entitlements WHERE id = 'ent-no-meta'`,
+      sql`SELECT metadata FROM org_quota_entitlements WHERE id = 'EntNoMetadata1'`,
     )
     expect(JSON.parse(rows[0].metadata)).toMatchObject({ note: 'first note' })
   })
@@ -240,14 +240,14 @@ describe('User entitlements API (admin)', () => {
     const user = (await signUpUser(app, 'unknown-ent@example.com')) as { user: { id: string } }
     const userId = user.user.id
 
-    const patch = await app.request(`/api/users/${userId}/entitlements/does-not-exist`, {
+    const patch = await app.request(`/api/users/${userId}/entitlements/DoesNotExist1`, {
       method: 'PATCH',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ bytes: 1 }),
     })
     expect(patch.status).toBe(404)
 
-    const del = await app.request(`/api/users/${userId}/entitlements/does-not-exist`, {
+    const del = await app.request(`/api/users/${userId}/entitlements/DoesNotExist1`, {
       method: 'DELETE',
       headers,
     })
@@ -469,6 +469,68 @@ describe('PUT /api/users/me/avatar', () => {
     form.set('file', makeFile('image/png'))
     const res = await app.request('/api/users/me/avatar', { method: 'PUT', headers, body: form })
     expect(res.status).toBe(503)
+  })
+
+  describe('Cloud failures answer with a product message [spec: error-messages/external-failure]', () => {
+    async function upload(cloud: Response | null, language: string) {
+      const { app, db } = await createTestApp()
+      if (cloud) {
+        await seedBusinessLicense(db)
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () => cloud.clone()),
+        )
+      }
+      const headers = await authedHeaders(app)
+      const form = new FormData()
+      form.set('file', makeFile('image/png'))
+      const res = await app.request('/api/users/me/avatar', {
+        method: 'PUT',
+        headers: { ...headers, 'Accept-Language': language },
+        body: form,
+      })
+      return { status: res.status, body: (await res.json()) as ErrorBody }
+    }
+
+    type ErrorBody = { error: { message: string; details: { reason: string }[] } }
+    const cases = [
+      {
+        name: 'an unpaired instance',
+        cloud: null,
+        status: 503,
+        en: 'This needs a connection to ZPan Cloud',
+        zh: '需要连接 ZPan Cloud',
+      },
+      {
+        name: 'an inactive license',
+        cloud: Response.json({ error: 'license_inactive' }, { status: 403 }),
+        status: 403,
+        en: 'The license is not active',
+        zh: '授权未激活',
+        reason: 'LICENSE_INACTIVE',
+      },
+      {
+        name: 'a Cloud outage',
+        cloud: new Response('upstream exploded', { status: 502 }),
+        status: 500,
+        en: 'ZPan Cloud could not complete the request. Try again later.',
+        zh: 'ZPan Cloud 未能完成请求，请稍后再试。',
+        reason: 'CLOUD_REQUEST_FAILED',
+      },
+    ]
+
+    for (const c of cases) {
+      it(`answers ${c.name} in the request language, without the code`, async () => {
+        const en = await upload(c.cloud, 'en')
+        const zh = await upload(c.cloud, 'zh-CN')
+        expect(en.status).toBe(c.status)
+        expect(en.body.error.message).toBe(c.en)
+        expect(zh.body.error.message).toBe(c.zh)
+        expect(zh.body.error.details).toEqual(en.body.error.details)
+        if (c.reason) expect(en.body.error.details[0].reason).toBe(c.reason)
+        expect(JSON.stringify(en.body)).not.toMatch(/cloud_required|license_inactive|cloud_request_failed/)
+      })
+    }
   })
 
   it('hosts the avatar on Cloud, writes user.image, returns the URL [spec: avatar/upload]', async () => {
@@ -752,5 +814,153 @@ describe('GET /api/users/:username', () => {
     expect(((await res.json()) as { shares: Array<{ token: string }> }).shares.map((share) => share.token)).toEqual([
       'only-available',
     ])
+  })
+})
+
+describe('GET /api/users (admin list)', () => {
+  type UserPage = {
+    items: Array<{ id: string; name: string; email: string; username: string | null; createdAt: string }>
+    nextPageToken: string | null
+  }
+
+  async function listPage(
+    app: ReturnType<typeof import('../app')['createApp']>,
+    headers: Record<string, string>,
+    params: Record<string, string>,
+  ) {
+    const res = await app.request(`/api/users?${new URLSearchParams(params)}`, { headers })
+    return { res, body: (await res.clone().json()) as UserPage }
+  }
+
+  it('returns 401 without a session', async () => {
+    const { app } = await createTestApp()
+    const res = await app.request('/api/users')
+    expect(res.status).toBe(401)
+  })
+
+  it('returns 403 for a non-admin user', async () => {
+    const { app } = await createTestApp()
+    await adminHeaders(app)
+    const headers = await authedHeaders(app, 'plain@example.com')
+    const res = await app.request('/api/users', { headers })
+    expect(res.status).toBe(403)
+  })
+
+  it('returns every user exactly once across cursor pages, newest first', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    for (const n of [1, 2, 3, 4, 5]) await signUpUser(app, `member${n}@example.com`, `Member ${n}`)
+    // Force ties on createdAt so the id tie-breaker is exercised.
+    await db.run(sql`UPDATE user SET created_at = 1700000000 WHERE email LIKE 'member%'`)
+
+    const ids: string[] = []
+    const sizes: number[] = []
+    let token: string | null = null
+    for (let i = 0; i < 6; i++) {
+      const params: Record<string, string> = { pageSize: '2' }
+      if (token) params.pageToken = token
+      const { res, body } = await listPage(app, headers, params)
+      expect(res.status).toBe(200)
+      sizes.push(body.items.length)
+      ids.push(...body.items.map((item) => item.id))
+      token = body.nextPageToken
+      if (!token) break
+    }
+    expect(sizes).toEqual([2, 2, 2])
+    expect(new Set(ids).size).toBe(6)
+    // The admin signed up first with a fresh timestamp, so it leads; the tied members follow by id desc.
+    const { body: all } = await listPage(app, headers, { pageSize: '100' })
+    expect(all.nextPageToken).toBeNull()
+    expect(all.items.map((item) => item.id)).toEqual(ids)
+    expect(all.items[0].email).toBe('admin@example.com')
+    const tied = all.items.slice(1).map((item) => item.id)
+    expect(tied).toEqual([...tied].sort().reverse())
+  })
+
+  it('searches name, email, and username case-insensitively [spec: list-pagination/user-search]', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await signUpUser(app, 'ann@example.com', 'Annabel Lee')
+    await signUpUser(app, 'bob@example.com', 'Robert')
+    await signUpUser(app, 'cat@example.com', 'Cat')
+    await db.run(sql`UPDATE user SET username = 'Zebra_Fan' WHERE email = 'cat@example.com'`)
+
+    const byName = await listPage(app, headers, { q: 'ANNABEL' })
+    expect(byName.body.items.map((u) => u.email)).toEqual(['ann@example.com'])
+    const byEmail = await listPage(app, headers, { q: 'BOB@EXAMPLE' })
+    expect(byEmail.body.items.map((u) => u.email)).toEqual(['bob@example.com'])
+    const byUsername = await listPage(app, headers, { q: 'zebra' })
+    expect(byUsername.body.items.map((u) => u.email)).toEqual(['cat@example.com'])
+    const none = await listPage(app, headers, { q: 'nobody-matches-this' })
+    expect(none.body).toEqual({ items: [], nextPageToken: null })
+  })
+
+  it('treats LIKE wildcards in the search term as literal characters', async () => {
+    const { app } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await signUpUser(app, 'u1@example.com', 'a_b')
+    await signUpUser(app, 'u2@example.com', 'axb')
+    await signUpUser(app, 'u3@example.com', '100% sure')
+    await signUpUser(app, 'u4@example.com', '100 sure')
+
+    const underscore = await listPage(app, headers, { q: 'a_b' })
+    expect(underscore.body.items.map((u) => u.name)).toEqual(['a_b'])
+    const percent = await listPage(app, headers, { q: '100%' })
+    expect(percent.body.items.map((u) => u.name)).toEqual(['100% sure'])
+    const wildcardOnly = await listPage(app, headers, { q: '%' })
+    expect(wildcardOnly.body.items.map((u) => u.name)).toEqual(['100% sure'])
+  })
+
+  it('pages the search result with the same filter', async () => {
+    const { app } = await createTestApp()
+    const headers = await adminHeaders(app)
+    for (const n of [1, 2, 3]) await signUpUser(app, `team${n}@example.com`, `Teammate ${n}`)
+    await signUpUser(app, 'other@example.com', 'Someone else')
+
+    const first = await listPage(app, headers, { q: 'teammate', pageSize: '2' })
+    expect(first.body.items).toHaveLength(2)
+    expect(first.body.nextPageToken).toBeTruthy()
+    const second = await listPage(app, headers, {
+      q: 'teammate',
+      pageSize: '2',
+      pageToken: first.body.nextPageToken as string,
+    })
+    expect(second.body.items).toHaveLength(1)
+    expect(second.body.nextPageToken).toBeNull()
+    const names = [...first.body.items, ...second.body.items].map((u) => u.name).sort()
+    expect(names).toEqual(['Teammate 1', 'Teammate 2', 'Teammate 3'])
+  })
+
+  it('rejects a tampered page token with 400 INVALID_PAGE_TOKEN', async () => {
+    const { app } = await createTestApp()
+    const headers = await adminHeaders(app)
+    for (const n of [1, 2]) await signUpUser(app, `t${n}@example.com`, `T ${n}`)
+    const first = await listPage(app, headers, { pageSize: '1' })
+    const { res } = await listPage(app, headers, { pageSize: '1', pageToken: `${first.body.nextPageToken}x` })
+    expect(res.status).toBe(400)
+    expect(await res.json()).toMatchObject({ error: { details: [{ reason: 'INVALID_PAGE_TOKEN' }] } })
+
+    const garbage = await listPage(app, headers, { pageToken: 'garbage' })
+    expect(garbage.res.status).toBe(400)
+  })
+
+  it('rejects a token reused with a different search or page size', async () => {
+    const { app } = await createTestApp()
+    const headers = await adminHeaders(app)
+    for (const n of [1, 2, 3]) await signUpUser(app, `s${n}@example.com`, `Sample ${n}`)
+    const first = await listPage(app, headers, { q: 'sample', pageSize: '1' })
+    const token = first.body.nextPageToken as string
+    expect(token).toBeTruthy()
+
+    const otherSearch = await listPage(app, headers, { q: 'other', pageSize: '1', pageToken: token })
+    expect(otherSearch.res.status).toBe(400)
+    const noSearch = await listPage(app, headers, { pageSize: '1', pageToken: token })
+    expect(noSearch.res.status).toBe(400)
+    const otherSize = await listPage(app, headers, { q: 'sample', pageSize: '2', pageToken: token })
+    expect(otherSize.res.status).toBe(400)
+    expect(await otherSize.res.json()).toMatchObject({ error: { details: [{ reason: 'INVALID_PAGE_TOKEN' }] } })
+
+    const same = await listPage(app, headers, { q: 'sample', pageSize: '1', pageToken: token })
+    expect(same.res.status).toBe(200)
   })
 })

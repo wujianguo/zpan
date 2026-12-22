@@ -1,3 +1,4 @@
+import type { ActorType } from '@shared/schemas'
 import type { Downloader, DownloadTask, DownloadTaskListItem } from '@shared/types'
 
 // ─── Errors ──────────────────────────────────────────────────────────────────
@@ -51,6 +52,9 @@ export interface DownloadTaskRecord {
   id: string
   orgId: string
   createdByUserId: string
+  requestedByActorType?: ActorType | null
+  requestedByActorRef?: string | null
+  requestedByActorIssuer?: string | null
   sourceType: string
   sourceUri: string
   displayName: string | null
@@ -82,7 +86,17 @@ export interface DownloadTaskRecord {
   startedAt: Date | null
   finishedAt: Date | null
   deletedAt: Date | null
+  infoHash: string | null
+  torrentId: string | null
+  torrentRole: TorrentRole | null
+  // A StremThru add's task: it fills a torrent for Torrents lists alone and
+  // writes no drive rows (ADR 0019).
+  listOnly: boolean
 }
+
+// How a download task uses Torrents: 'fill' for the task whose download is the
+// torrent's first, 'join' while it waits for another task's download.
+export type TorrentRole = 'fill' | 'join'
 
 export interface CreateDownloaderRecordInput {
   id: string
@@ -145,6 +159,9 @@ export interface CreateDownloadTaskRecordInput {
   id: string
   orgId: string
   createdByUserId: string
+  requestedByActorType?: ActorType
+  requestedByActorRef?: string
+  requestedByActorIssuer?: string | null
   sourceType: string
   sourceUri: string
   displayName: string | null
@@ -154,6 +171,8 @@ export interface CreateDownloadTaskRecordInput {
   assignedDownloaderId: string | null
   status: string
   assignedAt: Date | null
+  infoHash?: string | null
+  listOnly?: boolean
   now: Date
 }
 
@@ -205,12 +224,36 @@ export interface DownloadTaskRepo {
   /** Raw record scoped to org; throws DownloadError('not_found') when missing. */
   getRecord(orgId: string, id: string): Promise<DownloadTaskRecord>
   findRecord(id: string): Promise<DownloadTaskRecord | null>
+  // Several tasks at once, in no particular order; missing or deleted ones are left out.
+  findRecords(ids: readonly string[]): Promise<DownloadTaskRecord[]>
+  // The infoHash a task of the workspace learned for a link, if any did.
+  findInfoHashBySourceUri(orgId: string, sourceUri: string): Promise<string | null>
   listPendingCleanup(downloaderId: string, limit: number): Promise<DownloadTask[]>
   completeCleanup(id: string, downloaderId: string, now: Date): Promise<DownloadTaskRecord>
   /** Active task whose target is `folderPath` or a descendant of it. */
   findActiveTargetWithin(orgId: string, folderPath: string): Promise<DownloadTaskRecord | null>
   setFields(id: string, fields: UpdateDownloadTaskFields): Promise<void>
-  claimQueued(id: string, downloaderId: string, now: Date): Promise<boolean>
+  /** Assigns a queued task; `torrentRole` null clears a role left from an earlier run. */
+  claimQueued(id: string, downloaderId: string, now: Date, options?: { torrentRole?: null }): Promise<boolean>
+  /** A user's live tasks of the given source types in a workspace, newest first, with their total. */
+  listByCreator(params: {
+    orgId: string
+    userId: string
+    sourceTypes: readonly string[]
+    limit: number
+    offset: number
+  }): Promise<{ items: DownloadTaskRecord[]; total: number }>
+  /** The user's newest live task for an infoHash in a workspace, skipping the excluded statuses. */
+  findLatestByInfoHash(params: {
+    orgId: string
+    userId: string
+    infoHash: string
+    excludeStatuses: readonly string[]
+  }): Promise<DownloadTaskRecord | null>
+  /** Tasks attached to a torrent in the given role and statuses. */
+  listByTorrent(torrentId: string, role: TorrentRole, statuses: string[]): Promise<DownloadTaskRecord[]>
+  /** Queued tasks joined to a torrent that is no longer pending: not verifying, nor downloading by a live filler. */
+  listSettledJoins(limit: number): Promise<DownloadTaskRecord[]>
   delete(id: string, now: Date): Promise<void>
   /** Oldest queued tasks awaiting assignment. */
   listQueued(limit: number): Promise<DownloadTaskRecord[]>
@@ -219,12 +262,20 @@ export interface DownloadTaskRepo {
   /** Re-queue in-flight tasks held by stale downloaders. */
   requeueAssignedToMany(downloaderIds: string[], statuses: string[], now: Date): Promise<void>
   /** Resolve control states (canceling→canceled, pausing→paused) held by stale downloaders. */
-  resolveControlAssignedToMany(downloaderIds: string[], now: Date): Promise<void>
+  // Returns the tasks it settled to canceled.
+  resolveControlAssignedToMany(downloaderIds: string[], now: Date): Promise<Array<{ id: string; orgId: string }>>
   /** Drop the stale 'seeding' runtime on completed tasks not owned by a live downloader. */
   clearStaleSeedingRuntime(leaseCutoff: Date, now: Date): Promise<void>
 }
 
 export interface UpdateDownloadTaskFields {
+  // Appends a scrape_skipped event with this reason; not a column.
+  scrapeSkippedReason?: string
+  // Appends a torrent event; not a column.
+  torrentEvent?: 'cache_hit' | 'cache_joined'
+  infoHash?: string | null
+  torrentId?: string | null
+  torrentRole?: TorrentRole | null
   targetFolder?: string
   status?: string
   assignedDownloaderId?: string | null

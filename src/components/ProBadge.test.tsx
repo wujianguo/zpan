@@ -1,7 +1,13 @@
 // Tests for src/components/ProBadge.tsx
 import { cleanup, render } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import i18n, { i18nReady } from '@/i18n'
 import { ProBadge } from './ProBadge'
+
+beforeAll(async () => {
+  await i18nReady
+  await i18n.changeLanguage('en')
+})
 
 afterEach(cleanup)
 
@@ -11,10 +17,12 @@ describe('ProBadge', () => {
     expect(getByText('Pro')).toBeTruthy()
   })
 
-  it('renders with brand color #1A73E8', () => {
+  it('uses the primary theme token for its colors', () => {
     const { getByText } = render(<ProBadge />)
     const el = getByText('Pro')
-    expect(el.style.backgroundColor).toBe('rgb(26, 115, 232)')
+    expect(el.className).toContain('bg-primary')
+    expect(el.className).toContain('text-primary-foreground')
+    expect(el.style.backgroundColor).toBe('')
   })
 
   it('has pro-badge slot attribute', () => {

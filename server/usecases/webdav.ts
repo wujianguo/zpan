@@ -13,12 +13,15 @@
 // frame it), and the handler wraps it in a Response.
 
 import { DirType, ObjectStatus } from '@shared/constants'
+import { isTorrentKey } from '../domain/torrents'
 import { joinMatterPath } from '../domain/webdav'
-import { buildObjectKey, fileExt } from '../lib/path-template'
+import { assertObjectKeyOwner, buildObjectKey, fileExt } from '../lib/path-template'
 import type { Database } from '../platform/interface'
 import type { Deps } from './deps'
 import { assertFolderNotUsedByDownload } from './downloads/download-folders'
+import { chargedStorageId, duplicateMatterObject, releaseMatterObject } from './matter-objects'
 import {
+  type ActorIdentity,
   type ApiKeyAuth,
   ApiKeyRateLimitError,
   type DavDeadProperty,
@@ -308,26 +311,38 @@ export async function putWebDavFile(
     contentType: string
     contentLength: number | null
     body: ReadableStream | Uint8Array
+    createdBy: ActorIdentity
     onTiming?: (phase: 'storage' | 's3' | 'persist', durationMs: number) => void
   },
 ): Promise<PutWebDavOutcome> {
   const { orgId, userId, target, fileName, parent, contentType, contentLength, body } = params
+  assertObjectKeyOwner({ orgId, uid: userId })
   let startedAt = performance.now()
   const storage = target.matter ? await deps.storages.get(target.matter.storageId) : await deps.storages.select()
   params.onTiming?.('storage', performance.now() - startedAt)
   if (!storage) return { ok: false, reason: 'no_storage' }
 
+  // A file that references a torrent's bytes (bt/) gets an object of its own;
+  // bt/ objects are never overwritten (ADR 0019).
+  const references = !!target.matter && isTorrentKey(target.matter.object)
   const objectKey =
-    target.matter?.object && contentLength !== null
+    target.matter?.object && contentLength !== null && !references
       ? target.matter.object
       : buildObjectKey({ uid: userId, orgId, rawExt: fileExt(fileName) })
 
   const knownSizeDelta =
     contentLength === null ? 0 : target.matter ? contentLength - (target.matter.size ?? 0) : contentLength
 
+  // The org's quota counted the referenced file, but the storage did not: the
+  // storage gains every byte of the new object.
   const persisted = await withStorageUsageReservation(
     deps,
-    { orgId, storageId: storage.id, bytes: Math.max(0, knownSizeDelta) },
+    {
+      orgId,
+      storageId: storage.id,
+      bytes: Math.max(0, knownSizeDelta),
+      ...(references && contentLength !== null ? { storageBytes: contentLength } : {}),
+    },
     async (ctx) => {
       startedAt = performance.now()
       const uploadedSize = await deps.s3.putObject(storage, objectKey, body, contentType, contentLength ?? undefined)
@@ -338,8 +353,14 @@ export async function putWebDavFile(
         ctx.onRollback(() => deps.s3.deleteObject(storage, objectKey))
       }
 
-      if (contentLength === null && sizeDelta > 0) {
-        return withStorageUsageReservation(deps, { orgId, storageId: storage.id, bytes: sizeDelta }, () =>
+      if (contentLength === null && (sizeDelta > 0 || references)) {
+        const reservation = {
+          orgId,
+          storageId: storage.id,
+          bytes: sizeDelta,
+          ...(references ? { storageBytes: uploadedSize } : {}),
+        }
+        return withStorageUsageReservation(deps, reservation, () =>
           timedPersist(params.onTiming, () =>
             persistWebDavUpload(deps, {
               orgId,
@@ -350,6 +371,7 @@ export async function putWebDavFile(
               objectKey,
               contentType,
               uploadedSize,
+              createdBy: params.createdBy,
             }),
           ),
         )
@@ -365,12 +387,16 @@ export async function putWebDavFile(
           objectKey,
           contentType,
           uploadedSize,
+          createdBy: params.createdBy,
         }),
       )
       if (sizeDelta < 0) await deps.storageUsage.reconcile(orgId, [storage.id])
       return result
     },
   )
+  // The storage never counted the referenced object, so its usage is recounted
+  // with the new object's bytes.
+  if (references) await deps.storageUsage.reconcile(orgId, [storage.id])
   return {
     ok: true,
     status: persisted.status,
@@ -401,12 +427,13 @@ async function persistWebDavUpload(
     objectKey: string
     contentType: string
     uploadedSize: number
+    createdBy: ActorIdentity
   },
 ): Promise<{ status: 201 | 204; matterId: string; bytes: number }> {
   const { orgId, target, fileName, parent, storage, objectKey, contentType, uploadedSize } = params
   if (target.matter) {
     await deps.matter.applyUpload(orgId, target.matter, { type: contentType, size: uploadedSize, object: objectKey })
-    if (objectKey !== target.matter.object) await deps.s3.deleteObject(storage, target.matter.object)
+    if (objectKey !== target.matter.object) await releaseMatterObject(deps.s3, storage, target.matter.object)
     return { status: 204, matterId: target.matter.id, bytes: uploadedSize }
   }
 
@@ -420,6 +447,9 @@ async function persistWebDavUpload(
     object: objectKey,
     storageId: storage.id,
     status: ObjectStatus.ACTIVE,
+    createdByActorType: params.createdBy.type,
+    createdByActorRef: params.createdBy.ref,
+    createdByActorIssuer: params.createdBy.issuer,
   })
   return { status: 201, matterId: matter.id, bytes: uploadedSize }
 }
@@ -428,7 +458,7 @@ async function persistWebDavUpload(
 
 export async function createWebDavCollection(
   deps: Pick<Deps, 'matter' | 'storages'>,
-  params: { orgId: string; userId: string; name: string; parent: string },
+  params: { orgId: string; userId: string; name: string; parent: string; createdBy: ActorIdentity },
 ): Promise<void> {
   const storage = await deps.storages.select()
   await deps.matter.create({
@@ -441,6 +471,9 @@ export async function createWebDavCollection(
     object: '',
     storageId: storage.id,
     status: ObjectStatus.ACTIVE,
+    createdByActorType: params.createdBy.type,
+    createdByActorRef: params.createdBy.ref,
+    createdByActorIssuer: params.createdBy.issuer,
   })
 }
 
@@ -513,6 +546,7 @@ export async function copyWebDavFile(
     targetResourcePath: string
     replacedMatterId: string | null
     replacingTarget: boolean
+    createdBy: ActorIdentity
   },
 ): Promise<CopyWebDavFileOutcome> {
   const { orgId, userId, sourceMatter } = params
@@ -525,12 +559,19 @@ export async function copyWebDavFile(
     if (replaced) await assertFolderNotUsedByDownload(deps, { orgId: params.orgId, folder: replaced })
   }
 
-  return withStorageUsageReservation(deps, { orgId, storageId: sourceMatter.storageId, bytes }, async (ctx) => {
+  return withStorageUsageReservation(deps, { orgId, storageId: chargedStorageId(sourceMatter), bytes }, async (ctx) => {
     let newObject = ''
     if (sourceMatter.object && storage) {
-      newObject = buildObjectKey({ uid: userId, orgId, rawExt: fileExt(params.targetName) })
-      await deps.s3.copyObject(storage, sourceMatter.object, storage, newObject)
-      ctx.onRollback(() => deps.s3.deleteObject(storage, newObject))
+      const duplicate = await duplicateMatterObject(deps.s3, {
+        sourceStorage: storage,
+        sourceKey: sourceMatter.object,
+        targetStorage: storage,
+        uid: userId,
+        orgId,
+        name: params.targetName,
+      })
+      newObject = duplicate.key
+      ctx.onRollback(() => releaseMatterObject(deps.s3, storage, newObject))
     }
 
     if (params.replacedMatterId) {
@@ -539,6 +580,9 @@ export async function copyWebDavFile(
     }
     const copy = await deps.matter.copy({ ...sourceMatter, name: params.targetName }, params.targetParent, newObject, {
       onConflict: 'fail',
+      createdByActorType: params.createdBy.type,
+      createdByActorRef: params.createdBy.ref,
+      createdByActorIssuer: params.createdBy.issuer,
     })
     const copyPath = joinMatterPath(copy.parent, copy.name)
     await deps.webdavState.copyDeadProperties(orgId, params.sourceResourcePath, copyPath)
@@ -574,6 +618,7 @@ export async function copyWebDavCollection(
     targetMatter: Matter | null
     replacingTarget: boolean
     depth: '0' | 'infinity'
+    createdBy: ActorIdentity
   },
 ): Promise<CopyWebDavCollectionOutcome> {
   const { orgId, userId, sourceMatter, sourceRoot, targetMatter } = params
@@ -597,7 +642,7 @@ export async function copyWebDavCollection(
         : []
   const reservationInputs = ordered
     .filter((item) => item.dirtype === DirType.FILE && item.object && (item.size ?? 0) > 0)
-    .map((item) => ({ orgId, storageId: item.storageId, bytes: item.size ?? 0 }))
+    .map((item) => ({ orgId, storageId: chargedStorageId(item), bytes: item.size ?? 0 }))
 
   let missingStorage = false
   try {
@@ -612,9 +657,17 @@ export async function copyWebDavCollection(
             missingStorage = true
             return null
           }
-          objectKey = buildObjectKey({ uid: userId, orgId, rawExt: fileExt(item.name) })
-          await deps.s3.copyObject(storage, item.object, storage, objectKey)
-          ctx.onRollback(() => deps.s3.deleteObject(storage, objectKey))
+          const duplicate = await duplicateMatterObject(deps.s3, {
+            sourceStorage: storage,
+            sourceKey: item.object,
+            targetStorage: storage,
+            uid: userId,
+            orgId,
+            name: item.name,
+          })
+          const copiedKey = duplicate.key
+          objectKey = copiedKey
+          ctx.onRollback(() => releaseMatterObject(deps.s3, storage, copiedKey))
         }
         preparedCopies.push({ item, targetParent, objectKey })
       }
@@ -626,6 +679,9 @@ export async function copyWebDavCollection(
 
       const rootCopy = await deps.matter.copy({ ...sourceMatter, name: params.targetName }, params.targetParent, '', {
         onConflict: 'fail',
+        createdByActorType: params.createdBy.type,
+        createdByActorRef: params.createdBy.ref,
+        createdByActorIssuer: params.createdBy.issuer,
       })
       createdIds.push(rootCopy.id)
       await deps.webdavState.copyDeadProperties(orgId, sourceRoot, joinMatterPath(rootCopy.parent, rootCopy.name))
@@ -633,6 +689,9 @@ export async function copyWebDavCollection(
       for (const prepared of preparedCopies) {
         const copy = await deps.matter.copy(prepared.item, prepared.targetParent, prepared.objectKey, {
           onConflict: 'fail',
+          createdByActorType: params.createdBy.type,
+          createdByActorRef: params.createdBy.ref,
+          createdByActorIssuer: params.createdBy.issuer,
         })
         createdIds.push(copy.id)
         await deps.webdavState.copyDeadProperties(
@@ -697,6 +756,7 @@ export async function createWebDavLock(
     owner: string
     depth: string
     timeoutSeconds: number
+    createdBy: ActorIdentity
   },
 ): Promise<{ lock: DavLock; created: boolean } | null> {
   const { orgId, userId, target } = params
@@ -728,6 +788,9 @@ export async function createWebDavLock(
     object: objectKey,
     storageId: storage.id,
     status: ObjectStatus.ACTIVE,
+    createdByActorType: params.createdBy.type,
+    createdByActorRef: params.createdBy.ref,
+    createdByActorIssuer: params.createdBy.issuer,
   })
   const lock = await deps.webdavState.createLock({
     orgId,

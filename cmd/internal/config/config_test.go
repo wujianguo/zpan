@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -185,6 +186,9 @@ func TestWriteDefaultConfigWritesCommentedRuntimeHints(t *testing.T) {
 	if !strings.Contains(text, "  bt_listen_port: 6881") {
 		t.Fatalf("expected default BT listen port, got:\n%s", text)
 	}
+	if !strings.Contains(text, `  # bt_tracker_list_url: "`+DefaultBTTrackerListURL+`"`) || hasConfigLine(text, "  bt_trackers:") {
+		t.Fatalf("expected a commented tracker hint, got:\n%s", text)
+	}
 }
 
 func TestWriteConfigStoresGlobalTokenAndOmitsDefaultRuntimeBlocks(t *testing.T) {
@@ -293,10 +297,319 @@ func readConfigFile(t *testing.T, path string) string {
 }
 
 func hasConfigLine(text string, line string) bool {
-	for _, candidate := range strings.Split(text, "\n") {
-		if candidate == line {
-			return true
+	return slices.Contains(strings.Split(text, "\n"), line)
+}
+
+func TestLoadScrapeConfig(t *testing.T) {
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Scrape.Enabled || cfg.Scrape.Language != "en-US" {
+		t.Fatalf("scraping defaults = %+v", cfg.Scrape)
+	}
+
+	v = viper.New()
+	v.Set("server_url", "http://localhost:5173")
+	v.Set("downloader.scrape.enabled", true)
+	if _, err := Load(v); err == nil || !strings.Contains(err.Error(), "tmdb_token") {
+		t.Fatalf("scraping without a token: %v", err)
+	}
+
+	v.Set("downloader.scrape.tmdb_token", " secret ")
+	v.Set("downloader.scrape.language", "zh-CN")
+	v.Set("downloader.scrape.tmdb_api_url", "https://tmdb.example/3")
+	cfg, err = Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Scrape.Enabled || cfg.Scrape.TMDBToken != "secret" || cfg.Scrape.Language != "zh-CN" || cfg.Scrape.TMDBAPIURL != "https://tmdb.example/3" {
+		t.Fatalf("scrape = %+v", cfg.Scrape)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := WriteConfig(path, cfg, "token"); err != nil {
+		t.Fatal(err)
+	}
+	written, _ := os.ReadFile(path)
+	for _, line := range []string{"  scrape:\n    enabled: true\n", `tmdb_token: "secret"`, `language: "zh-CN"`, `tmdb_api_url: "https://tmdb.example/3"`} {
+		if !strings.Contains(string(written), line) {
+			t.Fatalf("written config lacks %q:\n%s", line, written)
 		}
 	}
-	return false
+}
+
+// [spec: download-tasks/qbittorrent-api-key-auth]
+func TestLoadReadsQBittorrentAPIKeyFromYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("server_url: http://localhost:5173\ndownloader:\n  qbittorrent:\n    url: http://qbit:8080\n    api_key: yaml-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v := viper.New()
+	v.SetConfigFile(path)
+
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.QBittorrentAPIKey != "yaml-key" || cfg.QBittorrentURL != "http://qbit:8080" {
+		t.Fatalf("unexpected qbittorrent config: url=%q key=%q", cfg.QBittorrentURL, cfg.QBittorrentAPIKey)
+	}
+	if !cfg.QBittorrentConfigured {
+		t.Fatal("expected api key config to configure external qbittorrent")
+	}
+}
+
+// [spec: download-tasks/qbittorrent-api-key-auth]
+func TestLoadReadsQBittorrentAPIKeyFromEnv(t *testing.T) {
+	t.Setenv("ZPAN_DOWNLOADER_QBITTORRENT_URL", "http://qbit:8080")
+	t.Setenv("ZPAN_DOWNLOADER_QBITTORRENT_API_KEY", "env-key")
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.QBittorrentAPIKey != "env-key" || cfg.QBittorrentURL != "http://qbit:8080" {
+		t.Fatalf("unexpected qbittorrent config: url=%q key=%q", cfg.QBittorrentURL, cfg.QBittorrentAPIKey)
+	}
+	if !cfg.QBittorrentConfigured {
+		t.Fatal("expected env api key to configure external qbittorrent")
+	}
+}
+
+func TestLoadTreatsQBittorrentAPIKeyAloneAsConfigured(t *testing.T) {
+	t.Setenv("ZPAN_DOWNLOADER_QBITTORRENT_API_KEY", "env-key")
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if !cfg.QBittorrentConfigured || cfg.QBittorrentURL != DefaultQBittorrentURL {
+		t.Fatalf("expected api key on the default url to configure external qbittorrent, got %#v", cfg)
+	}
+}
+
+// [spec: download-tasks/qbittorrent-api-key-saved]
+func TestWriteConfigStoresQBittorrentAPIKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Config{
+		ServerURL:             "https://zpan.space",
+		Engine:                "qbittorrent",
+		DownloadDir:           "/downloads",
+		StateDir:              "/state",
+		PollInterval:          time.Second,
+		MaxConcurrentTasks:    1,
+		SeedDuration:          time.Minute,
+		SeedMaxConcurrent:     1,
+		QBittorrentConfigured: true,
+		QBittorrentURL:        "http://qbit:8080",
+		QBittorrentAPIKey:     "api-key",
+	}
+	if err := WriteConfig(path, cfg, "token"); err != nil {
+		t.Fatal(err)
+	}
+	text := readConfigFile(t, path)
+	if !hasConfigLine(text, `    api_key: "api-key"`) {
+		t.Fatalf("expected qbittorrent api key, got:\n%s", text)
+	}
+	if strings.Contains(text, "    username:") || strings.Contains(text, "    password:") {
+		t.Fatalf("expected no empty credentials, got:\n%s", text)
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	loaded, err := Load(v)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if loaded.QBittorrentAPIKey != "api-key" || !loaded.QBittorrentConfigured {
+		t.Fatalf("expected written api key to round-trip, got %#v", loaded)
+	}
+}
+
+func TestLoadParsesStreamingEngine(t *testing.T) {
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if !cfg.StreamEnabled || cfg.StreamListenPort != 6882 || cfg.StreamDownloadLimit != 0 || cfg.StreamUploadLimit != 0 {
+		t.Fatalf("defaults = %+v", cfg)
+	}
+
+	v = viper.New()
+	v.Set("server_url", "http://localhost:5173")
+	v.Set("downloader.stream.enabled", false)
+	v.Set("downloader.stream.download_limit", "2MB")
+	v.Set("downloader.stream.upload_limit", "500KB")
+	cfg, err = Load(v)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.StreamEnabled || cfg.StreamDownloadLimit != 2_000_000 || cfg.StreamUploadLimit != 500_000 {
+		t.Fatalf("stream config = enabled %v, limits %d/%d", cfg.StreamEnabled, cfg.StreamDownloadLimit, cfg.StreamUploadLimit)
+	}
+
+	for key, value := range map[string]any{
+		"downloader.stream.download_limit": "fast",
+		"downloader.stream.upload_limit":   "slow",
+		"downloader.stream.listen_port":    70000,
+	} {
+		v = viper.New()
+		v.Set("server_url", "http://localhost:5173")
+		v.Set(key, value)
+		if _, err := Load(v); err == nil {
+			t.Errorf("%s = %v loaded", key, value)
+		}
+	}
+}
+
+func TestWriteConfigKeepsTheStreamingEngineSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Config{
+		ServerURL:           "http://localhost:5173",
+		DownloadDir:         "/downloads",
+		StateDir:            "/state",
+		MaxConcurrentTasks:  1,
+		StreamEnabled:       false,
+		StreamListenPort:    7000,
+		StreamDownloadLimit: 2_000_000,
+		StreamUploadLimit:   500_000,
+	}
+	if err := WriteConfig(path, cfg, "token"); err != nil {
+		t.Fatal(err)
+	}
+	v := viper.New()
+	v.SetConfigFile(path)
+	loaded, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.StreamEnabled || loaded.StreamListenPort != 7000 || loaded.StreamDownloadLimit != 2_000_000 || loaded.StreamUploadLimit != 500_000 {
+		t.Fatalf("reloaded stream config = %v %d %d %d", loaded.StreamEnabled, loaded.StreamListenPort, loaded.StreamDownloadLimit, loaded.StreamUploadLimit)
+	}
+}
+
+func TestLoadShutdownTimeout(t *testing.T) {
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownTimeout != 5*time.Minute {
+		t.Fatalf("expected default shutdown timeout 5m, got %s", cfg.ShutdownTimeout)
+	}
+
+	t.Setenv("ZPAN_DOWNLOADER_SHUTDOWN_TIMEOUT", "30s")
+	cfg, err = Load(viper.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownTimeout != 30*time.Second {
+		t.Fatalf("expected shutdown timeout from the environment, got %s", cfg.ShutdownTimeout)
+	}
+
+	t.Setenv("ZPAN_DOWNLOADER_SHUTDOWN_TIMEOUT", "-1s")
+	if _, err := Load(viper.New()); err == nil {
+		t.Fatal("expected a negative shutdown timeout to be rejected")
+	}
+}
+
+// [spec: download-tasks/shared-tracker-list]
+func TestLoadDefaultsTheTrackerListURL(t *testing.T) {
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BTTrackers != "" || cfg.BTTrackerListURL != DefaultBTTrackerListURL {
+		t.Fatalf("trackers = %q, list url = %q", cfg.BTTrackers, cfg.BTTrackerListURL)
+	}
+}
+
+// [spec: download-tasks/fixed-tracker-list]
+func TestLoadReadsTrackersFromEnv(t *testing.T) {
+	t.Setenv("ZPAN_DOWNLOADER_BT_TRACKERS", "udp://one/announce\nudp://two/announce")
+	t.Setenv("ZPAN_DOWNLOADER_BT_TRACKER_LIST_URL", " https://trackers.example/best.txt ")
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BTTrackers != "udp://one/announce\nudp://two/announce" || cfg.BTTrackerListURL != "https://trackers.example/best.txt" {
+		t.Fatalf("trackers = %q, list url = %q", cfg.BTTrackers, cfg.BTTrackerListURL)
+	}
+}
+
+func TestWriteConfigKeepsTheTrackerSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Config{
+		ServerURL:          "http://localhost:5173",
+		DownloadDir:        "/downloads",
+		StateDir:           "/state",
+		MaxConcurrentTasks: 1,
+		BTTrackers:         "udp://one/announce,udp://two/announce",
+		BTTrackerListURL:   "https://trackers.example/best.txt",
+	}
+	if err := WriteConfig(path, cfg, "token"); err != nil {
+		t.Fatal(err)
+	}
+	v := viper.New()
+	v.SetConfigFile(path)
+	loaded, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.BTTrackers != cfg.BTTrackers || loaded.BTTrackerListURL != cfg.BTTrackerListURL {
+		t.Fatalf("reloaded trackers = %q, list url = %q", loaded.BTTrackers, loaded.BTTrackerListURL)
+	}
+}
+
+func TestWriteConfigOmitsTheDefaultTrackerListURL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Config{ServerURL: "http://localhost:5173", MaxConcurrentTasks: 1, BTTrackerListURL: DefaultBTTrackerListURL}
+	if err := WriteConfig(path, cfg, "token"); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(content), "bt_tracker") {
+		t.Fatalf("expected no tracker settings, got:\n%s", content)
+	}
+}
+
+// The compose files in deploy/ publish the streaming engine's port from this
+// variable, so it must reach downloader.stream.listen_port.
+func TestLoadReadsTheStreamListenPortFromTheEnvironment(t *testing.T) {
+	v := viper.New()
+	v.Set("server_url", "http://localhost:5173")
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StreamListenPort != 6882 {
+		t.Fatalf("expected default stream listen port 6882, got %d", cfg.StreamListenPort)
+	}
+
+	t.Setenv("ZPAN_DOWNLOADER_STREAM_LISTEN_PORT", "7000")
+	cfg, err = Load(viper.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StreamListenPort != 7000 {
+		t.Fatalf("expected stream listen port 7000 from the environment, got %d", cfg.StreamListenPort)
+	}
 }

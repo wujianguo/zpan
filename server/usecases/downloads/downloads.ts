@@ -1,4 +1,5 @@
 import type {
+  ActorAttribution,
   CreateDownloaderInput,
   CreateDownloadTaskInput,
   DownloaderHeartbeatInput,
@@ -17,17 +18,24 @@ import type {
   DownloadTaskRuntime,
   DownloadTaskTimelineItem,
 } from '@shared/types'
-import { nanoid } from 'nanoid'
 import { ZPAN_CLOUD_URL_DEFAULT } from '../../../shared/constants'
+import { generateId } from '../../../shared/ids'
+import { fallbackActorAttribution } from '../../domain/actor-attribution'
 import { parseDownloadTaskEvents } from '../../domain/download-task-events'
 import { hasFeature } from '../../domain/licensing'
-import type { Platform } from '../../platform/interface'
+import { backgroundJobsEnabled, type Platform } from '../../platform/interface'
+import { resolveActorAttributions } from '../audit-actors'
+import { purgeCanceledTaskFiles } from '../object'
 import type {
+  ActorIdentity,
+  AgentInfoGateway,
+  AuditActorDirectory,
   AuditEvent,
   AuditRepo,
   DownloaderBootstrapCredentialRepo,
   DownloaderRecord,
   DownloaderRepo,
+  DownloadHubGateway,
   DownloadTaskRecord,
   DownloadTaskRepo,
   DownloadTokenGateway,
@@ -36,11 +44,24 @@ import type {
   ListDownloadTasksFilters,
   MatterRepo,
   RemoteDownloadUsageRepo,
+  ShareRepo,
   StorageRepo,
   UpdateDownloadTaskFields,
 } from '../ports'
-import { DownloadError, featureBlocked, unauthorized } from '../ports'
+import { AppError, actorIdentityKey, DownloadError, featureBlocked, unauthorized } from '../ports'
 import { loadBindingState } from '../site/licensing'
+import { completeFillTask } from '../torrents/complete'
+import { addDownloadEntry, failWaitingEntries, reopenTaskEntry } from '../torrents/entries'
+import {
+  isTorrentSource,
+  reportTaskTorrentInfo,
+  serveTaskFromTorrents,
+  settleJoinedTasks,
+  submittedInfoHash,
+  torrentsEnabled,
+} from '../torrents/fill'
+import { TORRENT_STREAM_CAPABILITY } from '../torrents/stream'
+import type { TorrentVerifyDeps } from '../torrents/verify'
 import { ensureDownloadFolderPath } from './download-folders'
 import { RemoteDownloadBillingBlockedError, reportRemoteDownloadUnit } from './remote-download-usage'
 
@@ -51,17 +72,22 @@ import { RemoteDownloadBillingBlockedError, reportRemoteDownloadUnit } from './r
 // is platform-per-call, mirroring auth.ts).
 
 export type DownloadsDeps = {
+  auditActorDirectory: AuditActorDirectory
+  agentInfo: AgentInfoGateway
   downloaders: DownloaderRepo
+  downloadHub: DownloadHubGateway
   downloaderBootstrapCredentials: DownloaderBootstrapCredentialRepo
   downloadTasks: DownloadTaskRepo
   downloadTokens: DownloadTokenGateway
   licenseBinding: LicenseBindingRepo
+  licenseCloudBaseUrl?: string
   licensingCloud: LicensingCloudGateway
   remoteDownloadUsage: RemoteDownloadUsageRepo
   audit: AuditRepo
   matter: MatterRepo
   storages: StorageRepo
-}
+  share: ShareRepo
+} & Omit<TorrentVerifyDeps, 'downloadTasks' | 'licenseBinding' | 'licenseCloudBaseUrl' | 'matter' | 'storages'>
 
 const DEFAULT_REMOTE_DOWNLOAD_UNIT_BYTES = 100 * 1024 * 1024
 const UPLOAD_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -71,11 +97,15 @@ const QUEUE_ASSIGN_BATCH = 20
 const CONTROL_TASK_PAGE_SIZE = 100
 const DOWNLOADER_ACTIVE_NEXT_POLL_SECONDS = 5
 const DOWNLOADER_IDLE_NEXT_POLL_SECONDS = 60
+// A downloader that streams torrents must start a new add within seconds: an
+// addon gives up on it after about 20 seconds (ADR 0022).
+// One with an open wake socket is rung when work arrives and keeps the idle
+// pace; one without polls at the active pace even when idle.
 const DOWNLOAD_TASK_TARGET_TYPE = 'download_task'
 const TASK_EVENT_PAGE_SIZE = 100
 
 const PAUSABLE_TASK_STATUSES = ['queued', 'assigned', 'downloading'] as const
-const CANCELABLE_TASK_STATUSES = [
+export const CANCELABLE_TASK_STATUSES = [
   'queued',
   'assigned',
   'downloading',
@@ -159,8 +189,8 @@ async function prepareDownloaderRegistration(
   userId: string,
   now: Date,
 ) {
-  const id = nanoid()
-  const jti = nanoid()
+  const id = generateId()
+  const jti = generateId()
   const token = await deps.downloadTokens.signDownloadToken(platform, {
     v: 1,
     typ: 'downloader',
@@ -256,6 +286,7 @@ export async function recordDownloaderHeartbeat(
     await deps.downloaders.recordHeartbeat(downloaderId, heartbeat, downloader.enabled, persistence.statusChanged, now)
   }
   await recoverStaleDownloaderAssignments(deps)
+  await settleJoinedTasks(deps, now)
   if (downloader.enabled) {
     await claimQueuedTasksForDownloader(deps, {
       id: downloaderId,
@@ -285,11 +316,67 @@ export async function recordDownloaderHeartbeat(
     ...updated,
     assignments: assignments.items,
     controls: [...controls.items, ...cleanupControls],
-    nextPollAfterSeconds:
-      assignments.items.length > 0 || hasActiveControls || cleanupControls.length > 0 || heartbeat.currentTasks > 0
-        ? DOWNLOADER_ACTIVE_NEXT_POLL_SECONDS
-        : DOWNLOADER_IDLE_NEXT_POLL_SECONDS,
+    nextPollAfterSeconds: downloaderNextPollSeconds(heartbeat, {
+      assignments: assignments.items.length,
+      activeControls: hasActiveControls,
+      cleanupControls: cleanupControls.length,
+    }),
   }
+}
+
+// A downloader with an open socket is rung for everything a heartbeat would
+// bring it: new work, pause, cancel, delete and suspension. Its heartbeat then
+// only reconciles state, so it keeps the idle pace even while it works. One
+// without a socket polls fast while it has work, and while it streams torrents,
+// since nothing can ring it when a player waits (ADR 0025).
+export function downloaderNextPollSeconds(
+  heartbeat: Pick<DownloaderHeartbeatInput, 'capabilities' | 'currentTasks' | 'socketConnected'>,
+  pending: { assignments: number; activeControls: boolean; cleanupControls: number },
+): number {
+  if (heartbeat.socketConnected) return DOWNLOADER_IDLE_NEXT_POLL_SECONDS
+  const busy =
+    pending.assignments > 0 ||
+    pending.activeControls ||
+    pending.cleanupControls > 0 ||
+    heartbeat.currentTasks > 0 ||
+    heartbeat.capabilities.includes(TORRENT_STREAM_CAPABILITY)
+  return busy ? DOWNLOADER_ACTIVE_NEXT_POLL_SECONDS : DOWNLOADER_IDLE_NEXT_POLL_SECONDS
+}
+
+function requireWebSocketUpgrade(upgrade: Request): void {
+  if (upgrade.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+    throw new AppError(426, 'Expected a WebSocket upgrade', { canonicalStatus: 'FAILED_PRECONDITION' })
+  }
+}
+
+function hubUnavailable(): AppError {
+  return new AppError(501, 'Live sockets are not available on this deployment', { canonicalStatus: 'UNIMPLEMENTED' })
+}
+
+// The downloader's socket to the hub: the server rings it there when work
+// arrives, and the downloader reports progress on it (ADR 0025).
+export async function openDownloaderSocket(
+  deps: Pick<DownloadsDeps, 'downloadHub'>,
+  upgrade: Request,
+  downloaderId: string,
+): Promise<Response> {
+  requireWebSocketUpgrade(upgrade)
+  const socket = await deps.downloadHub.connectDownloader(upgrade, downloaderId)
+  if (!socket) throw hubUnavailable()
+  return socket
+}
+
+// A viewer's socket to the hub, on which it receives the live progress of the
+// organization's download tasks (ADR 0025).
+export async function openDownloadViewerSocket(
+  deps: Pick<DownloadsDeps, 'downloadHub'>,
+  upgrade: Request,
+  orgId: string,
+): Promise<Response> {
+  requireWebSocketUpgrade(upgrade)
+  const socket = await deps.downloadHub.connectViewer(upgrade, orgId)
+  if (!socket) throw hubUnavailable()
+  return socket
 }
 
 export function downloaderHeartbeatPersistence(
@@ -311,17 +398,27 @@ export async function createDownloadTask(
   orgId: string,
   userId: string,
   input: CreateDownloadTaskInput,
+  requestedBy: ActorIdentity = { type: 'user', ref: userId, issuer: null },
+  // The Torrents list entry a StremThru add created: the task downloads the
+  // torrent for that entry alone and writes no drive files
+  // (ADR 0019). Without one, a magnet or torrent URL task
+  // lands in the drive and in the list.
+  options: { listEntryId?: string } = {},
 ): Promise<DownloadTask> {
   const targetFolder = await ensureDownloadFolderPath(deps, {
     orgId,
     folderPath: input.targetFolder,
+    createdBy: requestedBy,
   })
   const now = new Date()
-  const id = nanoid()
+  const id = generateId()
   await deps.downloadTasks.insert({
     id,
     orgId,
     createdByUserId: userId,
+    requestedByActorType: requestedBy.type,
+    requestedByActorRef: requestedBy.ref ?? userId,
+    requestedByActorIssuer: requestedBy.issuer,
     sourceType: input.source.type,
     sourceUri: input.source.uri,
     displayName: input.name ?? null,
@@ -331,9 +428,24 @@ export async function createDownloadTask(
     assignedDownloaderId: null,
     status: 'queued',
     assignedAt: null,
+    infoHash: submittedInfoHash(input.source),
+    listOnly: !!options.listEntryId,
     now,
   })
-  return deps.downloadTasks.get(orgId, id)
+  // A magnet's infoHash is known now: a torrent on the instance completes the task at
+  // once, and one already downloading takes the task along.
+  if (isTorrentSource(input.source.type) && (await torrentsEnabled(deps))) {
+    const task = await deps.downloadTasks.getRecord(orgId, id)
+    if (options.listEntryId) {
+      await deps.workspaceTorrents.update(options.listEntryId, { taskId: id, error: null, updatedAt: now })
+    } else {
+      await addDownloadEntry(deps, task, requestedBy, now)
+    }
+    await serveTaskFromTorrents(deps, task, now)
+  }
+  const created = await deps.downloadTasks.get(orgId, id)
+  if (created.status.state === 'queued') await deps.downloadHub.wake()
+  return decorateDownloadTaskActors(deps, created)
 }
 
 export async function listDownloadTasks(
@@ -345,10 +457,13 @@ export async function listDownloadTasks(
   nextBoundary: { createdAt: Date; id: string } | null
 }> {
   const { items, rows, nextBoundary } = await deps.downloadTasks.list(opts)
-  if (!opts.includeUploadToken) return { items, nextBoundary }
-  const decorated = await Promise.all(
+  if (!opts.includeUploadToken) {
+    return { items: await decorateDownloadTasksActors(deps, items), nextBoundary }
+  }
+  const tasksWithUploadTokens = await Promise.all(
     items.map((task, index) => decorateWithUploadToken(deps, platform, task, rows[index])),
   )
+  const decorated = await decorateDownloadTasksActors(deps, tasksWithUploadTokens)
   return { items: decorated, nextBoundary }
 }
 
@@ -362,8 +477,39 @@ export async function listDownloadTaskItems(
   return deps.downloadTasks.listItems(opts)
 }
 
-export function getDownloadTask(deps: DownloadsDeps, orgId: string, id: string): Promise<DownloadTask> {
-  return deps.downloadTasks.get(orgId, id)
+export async function getDownloadTask(deps: DownloadsDeps, orgId: string, id: string): Promise<DownloadTask> {
+  return decorateDownloadTaskActors(deps, await deps.downloadTasks.get(orgId, id))
+}
+
+async function decorateDownloadTaskActors(deps: DownloadsDeps, task: DownloadTask): Promise<DownloadTask> {
+  return (await decorateDownloadTasksActors(deps, [task]))[0]
+}
+
+async function decorateDownloadTasksActors(
+  deps: DownloadsDeps,
+  tasks: readonly DownloadTask[],
+): Promise<DownloadTask[]> {
+  const identities = tasks
+    .flatMap((task) => [
+      task.requestedBy && { type: task.requestedBy.type, ref: task.requestedBy.ref, issuer: task.requestedBy.issuer },
+      task.status.assignment && { type: 'device' as const, ref: task.status.assignment.downloaderId, issuer: null },
+    ])
+    .filter((identity): identity is ActorIdentity => identity !== null)
+  const actors = await resolveActorAttributions(deps, identities)
+  return tasks.map((task) => decorateDownloadTaskActor(task, actors))
+}
+
+function decorateDownloadTaskActor(task: DownloadTask, actors: ReadonlyMap<string, ActorAttribution>): DownloadTask {
+  const requestedBy = task.requestedBy ? (actors.get(actorIdentityKey(task.requestedBy)) ?? task.requestedBy) : null
+  const assignment = task.status.assignment
+    ? {
+        ...task.status.assignment,
+        executor:
+          actors.get(actorIdentityKey({ type: 'device', ref: task.status.assignment.downloaderId, issuer: null })) ??
+          task.status.assignment.executor,
+      }
+    : null
+  return { ...task, requestedBy, status: { ...task.status, assignment } }
 }
 
 export async function getDownloadTaskTimeline(
@@ -393,20 +539,27 @@ export async function updateDownloadTask(
   platform: Platform,
   id: string,
   input: UpdateDownloadTaskInput,
-  actor: { orgId?: string; downloaderId?: string },
+  actor: { downloaderId: string },
 ): Promise<DownloadTask> {
   if (input.cleanupCompleted === true) {
-    if (!actor.downloaderId) throw new DownloadError('forbidden')
     const task = await deps.downloadTasks.completeCleanup(id, actor.downloaderId, new Date())
     return downloadTaskFromRecord(task)
   }
   const task = await deps.downloadTasks.findRecord(id)
   if (!task) throw new DownloadError('not_found')
-  if (actor.orgId && task.orgId !== actor.orgId) throw new DownloadError('not_found')
-  if (actor.downloaderId && task.assignedDownloaderId !== actor.downloaderId) throw new DownloadError('forbidden')
+  if (task.assignedDownloaderId !== actor.downloaderId) throw new DownloadError('forbidden')
 
   const now = new Date()
-  if (actor.downloaderId && task.status === 'pausing' && input.status === 'paused') {
+  if (input.torrentInfo !== undefined) {
+    // Only before the upload starts: files uploaded earlier are ordinary drive
+    // files, so a fill that starts during the upload could never be complete.
+    if (!['assigned', 'downloading'].includes(task.status)) {
+      throw new DownloadError('invalid_state', `Task is ${task.status}`)
+    }
+    await reportTaskTorrentInfo(deps, { task, downloaderId: actor.downloaderId, info: input.torrentInfo }, now)
+    return deps.downloadTasks.get(task.orgId, id)
+  }
+  if (task.status === 'pausing' && input.status === 'paused') {
     await deps.downloadTasks.setFields(id, {
       status: 'paused',
       runtime: serializeTaskRuntime(stoppedRuntime(task.runtime)),
@@ -414,28 +567,24 @@ export async function updateDownloadTask(
     })
     return deps.downloadTasks.get(task.orgId, id)
   }
-  if (actor.downloaderId && task.status === 'canceling' && input.status === 'canceled') {
+  if (task.status === 'canceling' && input.status === 'canceled') {
+    const runtime = stoppedRuntime(task.runtime)
     await deps.downloadTasks.setFields(id, {
       status: 'canceled',
-      runtime: serializeTaskRuntime(stoppedRuntime(task.runtime)),
+      runtime: serializeTaskRuntime(
+        input.runtime?.state === undefined ? runtime : { ...runtime, state: input.runtime.state },
+      ),
       finishedAt: task.finishedAt ?? now,
       updatedAt: now,
     })
+    await purgeCanceledTaskFiles(deps, task.orgId, id)
+    if (isTorrentSource(task.sourceType)) await failWaitingEntries(deps, task, null, now)
     return deps.downloadTasks.get(task.orgId, id)
   }
-  if (actor.downloaderId && ['pausing', 'paused', 'canceling', 'canceled'].includes(task.status)) {
+  if (['pausing', 'paused', 'canceling', 'canceled'].includes(task.status)) {
     throw new DownloadError('invalid_state', `Task is ${task.status}`)
   }
-  if (actor.orgId && !actor.downloaderId) {
-    const onlyCancel =
-      input.status === 'canceled' &&
-      input.progress === undefined &&
-      input.errorMessage === undefined &&
-      input.resultObjectId === undefined &&
-      input.runtime === undefined
-    if (!onlyCancel) throw new DownloadError('forbidden')
-  }
-  if (actor.downloaderId && isRetainedSeedReport(input) && task.status !== 'completed') {
+  if (isRetainedSeedReport(input) && task.status !== 'completed') {
     return deps.downloadTasks.get(task.orgId, id)
   }
 
@@ -456,12 +605,15 @@ export async function updateDownloadTask(
   // no-credit task out of downloading entirely. Capped at the task's total size,
   // so the lifetime charge stays exactly ceil(total / unit) — same as before,
   // only billed earlier.
-  if (actor.downloaderId && (status === 'downloading' || nextDownloadedBytes > currentDownloadedBytes)) {
+  if (status === 'downloading' || nextDownloadedBytes > currentDownloadedBytes) {
     const downloader = await deps.downloaders.getRecord(actor.downloaderId)
     const unitBytes = downloader.remoteDownloadCreditUnitBytes
-    const totalUnits = totalBytes > 0 ? Math.ceil(totalBytes / unitBytes) : Number.POSITIVE_INFINITY
-    const targetUnits = Math.min(Math.ceil(nextDownloadedBytes / unitBytes) + 1, totalUnits)
-    const currentUnits = Math.ceil(task.billingChargedBytes / unitBytes)
+    const { targetUnits, currentUnits } = billingUnits({
+      unitBytes,
+      totalBytes,
+      downloadedBytes: nextDownloadedBytes,
+      chargedBytes: task.billingChargedBytes,
+    })
     const cloudBaseUrl = platform.getEnv('ZPAN_CLOUD_URL') ?? ZPAN_CLOUD_URL_DEFAULT
     try {
       for (let unit = currentUnits + 1; unit <= targetUnits; unit += 1) {
@@ -495,6 +647,11 @@ export async function updateDownloadTask(
     }
   }
 
+  // A task filling a torrent completes it: check 2 and piece verification.
+  if (status === 'completed' && task.status !== 'completed' && task.torrentRole === 'fill') {
+    await completeFillTask(deps, { task, backgroundJobs: backgroundJobsEnabled(platform) }, now)
+  }
+
   const nextFinishedAt =
     task.finishedAt ?? (input.status !== undefined && ['completed', 'failed', 'canceled'].includes(status) ? now : null)
 
@@ -506,6 +663,7 @@ export async function updateDownloadTask(
     billingChargedCredits,
     billingStatus,
     errorMessage: input.errorMessage === undefined ? task.errorMessage : input.errorMessage,
+    scrapeSkippedReason: input.scrapeSkippedReason,
     resultObjectId: input.resultObjectId === undefined ? task.resultObjectId : input.resultObjectId,
     runtime: serializeTaskRuntime(nextRuntime),
     startedAt: task.startedAt ?? (status === 'downloading' ? now : null),
@@ -515,6 +673,12 @@ export async function updateDownloadTask(
   }
 
   await deps.downloadTasks.setFields(id, fields)
+  if (status === 'failed' && task.status !== 'failed' && isTorrentSource(task.sourceType)) {
+    await failWaitingEntries(deps, task, fields.errorMessage ?? null, now)
+  }
+  // The downloader learns of a suspension from its heartbeat's controls; ring
+  // it so it stops pulling bytes now rather than at its next idle heartbeat.
+  if (status === 'suspended' && task.status !== 'suspended') await deps.downloadHub.wake([actor.downloaderId])
 
   return deps.downloadTasks.get(task.orgId, id)
 }
@@ -550,6 +714,7 @@ export async function performDownloadTaskAction(
       throw new DownloadError('invalid_state', 'Only completed, failed, or canceled tasks can be deleted')
     }
     await deps.downloadTasks.delete(id, now)
+    await wakeAssignedDownloader(deps, task)
     return { id, deleted: true }
   }
 
@@ -564,6 +729,7 @@ export async function performDownloadTaskAction(
       runtime: serializeTaskRuntime(stoppedRuntime(task.runtime)),
       updatedAt: now,
     })
+    if (status === 'pausing') await wakeAssignedDownloader(deps, task)
     return deps.downloadTasks.get(orgId, id)
   }
 
@@ -580,6 +746,7 @@ export async function performDownloadTaskAction(
       runtime: clearTaskRuntimeMessageJson(task.runtime),
       updatedAt: now,
     })
+    await deps.downloadHub.wake()
     return deps.downloadTasks.get(orgId, id)
   }
 
@@ -599,6 +766,12 @@ export async function performDownloadTaskAction(
       finishedAt: status === 'canceled' ? (task.finishedAt ?? now) : task.finishedAt,
       updatedAt: now,
     })
+    if (status === 'canceled') {
+      await purgeCanceledTaskFiles(deps, orgId, id)
+      if (isTorrentSource(task.sourceType)) await failWaitingEntries(deps, task, null, now)
+    } else {
+      await wakeAssignedDownloader(deps, task)
+    }
     return deps.downloadTasks.get(orgId, id)
   }
 
@@ -614,12 +787,16 @@ export async function performDownloadTaskAction(
       errorCode: null,
       errorMessage: null,
       resultObjectId: null,
+      torrentId: null,
+      torrentRole: null,
       runtime: clearTaskRuntimeMessageJson(task.runtime),
       assignedAt: null,
       startedAt: null,
       finishedAt: null,
       updatedAt: now,
     })
+    await reopenTaskEntry(deps, id, now)
+    await deps.downloadHub.wake()
     return deps.downloadTasks.get(orgId, id)
   }
 
@@ -640,16 +817,29 @@ export async function performDownloadTaskAction(
       errorCode: null,
       errorMessage: null,
       resultObjectId: null,
+      torrentId: null,
+      torrentRole: null,
       runtime: null,
       assignedAt: null,
       startedAt: null,
       finishedAt: null,
       updatedAt: now,
     })
+    await reopenTaskEntry(deps, id, now)
+    await deps.downloadHub.wake()
     return deps.downloadTasks.get(orgId, id)
   }
 
   throw new DownloadError('invalid_state')
+}
+
+// A pause, cancel or cleanup reaches the downloader through its heartbeat's
+// controls; ringing it delivers the command now.
+async function wakeAssignedDownloader(
+  deps: Pick<DownloadsDeps, 'downloadHub'>,
+  task: Pick<DownloadTaskRecord, 'assignedDownloaderId'>,
+): Promise<void> {
+  if (task.assignedDownloaderId) await deps.downloadHub.wake([task.assignedDownloaderId])
 }
 
 async function ensureTaskTargetFolder(deps: DownloadsDeps, task: DownloadTaskRecord): Promise<string> {
@@ -657,16 +847,6 @@ async function ensureTaskTargetFolder(deps: DownloadsDeps, task: DownloadTaskRec
     orgId: task.orgId,
     folderPath: task.targetFolder,
   })
-}
-
-export async function assertTaskUploadAllowed(
-  deps: DownloadsDeps,
-  params: { taskId: string; downloaderId: string },
-): Promise<DownloadTaskRecord> {
-  const task = await deps.downloadTasks.findRecord(params.taskId)
-  if (!task || task.assignedDownloaderId !== params.downloaderId) throw new DownloadError('forbidden')
-  if (!['assigned', 'downloading', 'uploading'].includes(task.status)) throw new DownloadError('invalid_state')
-  return task
 }
 
 // ─── Assignment / recovery ───────────────────────────────────────────────────
@@ -678,10 +858,20 @@ async function claimQueuedTasksForDownloader(
   if (params.freeSlots <= 0) return
   const tasks = await deps.downloadTasks.listQueued(QUEUE_ASSIGN_BATCH)
   let remaining = params.freeSlots
+  let cacheEnabled: boolean | undefined
   for (const task of tasks) {
     if (remaining <= 0) break
     if (!canDownloaderRunSource(params.capabilities, task.sourceType)) continue
-    if (await deps.downloadTasks.claimQueued(task.id, params.id, params.now)) {
+    if (isTorrentSource(task.sourceType)) {
+      cacheEnabled ??= await torrentsEnabled(deps)
+      // The torrent may have reached the instance, or started downloading, since submit.
+      if (cacheEnabled && (await serveTaskFromTorrents(deps, task, params.now)) !== 'miss') continue
+    }
+    // A task fills a torrent only once its downloader reports the info
+    // dictionary (ADR 0019); a fresh assignment starts without
+    // a role, and a downloader that never reports one uploads into the drive.
+    const options = task.torrentRole ? { torrentRole: null } : undefined
+    if (await deps.downloadTasks.claimQueued(task.id, params.id, params.now, options)) {
       remaining -= 1
     }
   }
@@ -704,7 +894,8 @@ async function recoverStaleDownloaderAssignments(deps: DownloadsDeps): Promise<v
   await deps.downloadTasks.clearStaleSeedingRuntime(leaseCutoff, now)
   const unreachableIds = await deps.downloaders.listUnreachableIds(leaseCutoff)
   if (unreachableIds.length > 0) {
-    await deps.downloadTasks.resolveControlAssignedToMany(unreachableIds, now)
+    const canceled = await deps.downloadTasks.resolveControlAssignedToMany(unreachableIds, now)
+    for (const task of canceled) await purgeCanceledTaskFiles(deps, task.orgId, task.id)
   }
   // Requeue in-flight work and flip status to offline only on the online→offline
   // transition, so already-handled tasks are not re-queued repeatedly.
@@ -757,11 +948,28 @@ function createTaskUploadToken(
     orgId: params.orgId,
     targetFolder: params.targetFolder,
     createdByUserId: params.createdByUserId,
-    scopes: ['objects:create', 'objects:upload', 'objects:confirm'],
+    scopes: ['objects:read', 'objects:create', 'objects:upload', 'objects:confirm', 'objects:delete'],
     jti: `${params.taskId}:${params.downloaderId}:${params.assignedAt.getTime()}`,
     iat: issuedAt,
     exp,
   })
+}
+
+// Remote-download credits are authorized one unit ahead of the bytes pulled and
+// capped at the task's total size: a report owes units while targetUnits is
+// above currentUnits.
+export function billingUnits(input: {
+  unitBytes: number
+  totalBytes: number
+  downloadedBytes: number
+  chargedBytes: number
+}): { targetUnits: number; currentUnits: number } {
+  const { unitBytes } = input
+  const totalUnits = input.totalBytes > 0 ? Math.ceil(input.totalBytes / unitBytes) : Number.POSITIVE_INFINITY
+  return {
+    targetUnits: Math.min(Math.ceil(input.downloadedBytes / unitBytes) + 1, totalUnits),
+    currentUnits: Math.ceil(input.chargedBytes / unitBytes),
+  }
 }
 
 // ─── Runtime merge helpers ───────────────────────────────────────────────────
@@ -770,7 +978,7 @@ function isRetainedSeedReport(input: UpdateDownloadTaskInput): boolean {
   return input.status === undefined && input.runtime?.phase === 'seeding'
 }
 
-function nextTaskRuntime(
+export function nextTaskRuntime(
   current: DownloadTaskRuntime | null,
   input: UpdateDownloadTaskInput['runtime'],
   progress: UpdateDownloadTaskInput['progress'],
@@ -929,7 +1137,13 @@ function taskEventTimelineItem(taskId: string, event: DownloadTaskEvent): Downlo
         ? 'download_task_cleanup_requested'
         : event.type === 'cleanup_completed'
           ? 'download_task_cleanup_completed'
-          : 'download_task_error'
+          : event.type === 'scrape_skipped'
+            ? 'download_task_scrape_skipped'
+            : event.type === 'cache_hit'
+              ? 'download_task_cache_hit'
+              : event.type === 'cache_joined'
+                ? 'download_task_cache_joined'
+                : 'download_task_error'
   const metadata = {
     attempt: event.attempt,
     from: event.from,
@@ -999,6 +1213,9 @@ function actionTitle(action: string): string {
     download_task_restart_requested: 'Restart requested',
     download_task_deleted: 'Task deleted',
     download_task_error: 'Error reported',
+    download_task_scrape_skipped: 'Uploaded without media scraping',
+    download_task_cache_hit: 'Completed by instant transfer',
+    download_task_cache_joined: 'Joined a download already in progress',
     download_task_cleanup_requested: 'Downloader cleanup requested',
     download_task_cleanup_completed: 'Downloader cleanup completed',
     download_resolve_started: 'Resolving source',
@@ -1031,17 +1248,26 @@ function actionDetail(metadata: Record<string, unknown> | null): string | null {
 
 function actionSeverity(action: string): DownloadTaskTimelineItem['severity'] {
   if (action.includes('failed') || action.includes('error')) return 'error'
-  if (action.includes('suspended') || action.includes('offline')) return 'warning'
-  if (action.includes('completed')) return 'success'
+  if (action.includes('suspended') || action.includes('offline') || action.includes('skipped')) return 'warning'
+  if (action.includes('completed') || action === 'download_task_cache_hit') return 'success'
   return 'info'
 }
 
 function downloadTaskFromRecord(row: DownloadTaskRecord): DownloadTask {
   const runtime = parseTaskRuntime(row.runtime)
+  const requestedBy =
+    row.requestedByActorType && row.requestedByActorRef
+      ? fallbackActorAttribution({
+          type: row.requestedByActorType,
+          ref: row.requestedByActorRef,
+          issuer: row.requestedByActorIssuer ?? null,
+        })
+      : null
   return {
     id: row.id,
     orgId: row.orgId,
     createdBy: row.createdByUserId,
+    requestedBy,
     spec: {
       source: {
         type: row.sourceType as DownloadTask['spec']['source']['type'],
@@ -1050,6 +1276,7 @@ function downloadTaskFromRecord(row: DownloadTaskRecord): DownloadTask {
       destination: {
         folder: row.targetFolder,
         name: row.displayName,
+        listOnly: row.listOnly,
       },
       labels: {
         category: row.category,
@@ -1060,7 +1287,11 @@ function downloadTaskFromRecord(row: DownloadTaskRecord): DownloadTask {
       state: row.status as DownloadTask['status']['state'],
       attempt: row.attempt,
       assignment: row.assignedDownloaderId
-        ? { downloaderId: row.assignedDownloaderId, assignedAt: row.assignedAt?.toISOString() ?? null }
+        ? {
+            downloaderId: row.assignedDownloaderId,
+            assignedAt: row.assignedAt?.toISOString() ?? null,
+            executor: fallbackActorAttribution({ type: 'device', ref: row.assignedDownloaderId, issuer: null }),
+          }
         : null,
       progress: runtime?.progress ?? {
         download: { bytes: 0, totalBytes: null, bytesPerSecond: 0 },
@@ -1099,7 +1330,7 @@ function parseStringArray(value: string): string[] {
   }
 }
 
-function parseTaskRuntime(value: string | null): DownloadTaskRuntime | null {
+export function parseTaskRuntime(value: string | null): DownloadTaskRuntime | null {
   if (!value) return null
   return downloadTaskRuntimeSchema.parse(JSON.parse(value))
 }

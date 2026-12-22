@@ -3,17 +3,20 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useRouterState } from '@tanstack/react-router'
 import {
   ChevronRight,
+  Clapperboard,
   Download,
   FileText,
   FolderOpen,
   Image,
   ListChecks,
+  Magnet,
   Music,
   Share2,
   Trash2,
+  Tv,
   Video,
 } from 'lucide-react'
-import { useTranslation } from 'react-i18next'
+import { Trans, useTranslation } from 'react-i18next'
 import { useBranding } from '@/components/branding/BrandingProvider'
 import { Badge } from '@/components/ui/badge'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
@@ -64,6 +67,9 @@ export function AppSidebar() {
   const activeDownloads = pathname.startsWith('/downloads')
   const activeTasks = pathname.startsWith('/tasks')
   const activeImageHost = pathname === '/image-host'
+  const activeMovies = pathname.startsWith('/movies')
+  const activeShows = pathname.startsWith('/shows')
+  const activeTorrents = pathname.startsWith('/torrents')
 
   return (
     <Sidebar>
@@ -95,6 +101,14 @@ export function AppSidebar() {
                 </SidebarMenuItem>
               </Collapsible>
               <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={activeFileType('documents')}>
+                  <Link to="/files" search={{ type: 'documents' }}>
+                    <FileText className="h-4 w-4" />
+                    <span>{t('nav.documents')}</span>
+                  </Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
                 <SidebarMenuButton asChild isActive={activeFileType('photos')}>
                   <Link to="/files" search={{ type: 'photos' }}>
                     <Image className="h-4 w-4" />
@@ -119,10 +133,18 @@ export function AppSidebar() {
                 </SidebarMenuButton>
               </SidebarMenuItem>
               <SidebarMenuItem>
-                <SidebarMenuButton asChild isActive={activeFileType('documents')}>
-                  <Link to="/files" search={{ type: 'documents' }}>
-                    <FileText className="h-4 w-4" />
-                    <span>{t('nav.documents')}</span>
+                <SidebarMenuButton asChild isActive={activeMovies}>
+                  <Link to="/movies">
+                    <Clapperboard className="h-4 w-4" />
+                    <span>{t('nav.movies')}</span>
+                  </Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={activeShows}>
+                  <Link to="/shows">
+                    <Tv className="h-4 w-4" />
+                    <span>{t('nav.shows')}</span>
                   </Link>
                 </SidebarMenuButton>
               </SidebarMenuItem>
@@ -131,6 +153,14 @@ export function AppSidebar() {
                   <Link to="/shares" search={{ status: 'all', box: 'sent' }}>
                     <Share2 className="h-4 w-4" />
                     <span>{t('nav.shares')}</span>
+                  </Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild isActive={activeTorrents}>
+                  <Link to="/torrents">
+                    <Magnet className="h-4 w-4" />
+                    <span>{t('nav.torrents')}</span>
                   </Link>
                 </SidebarMenuButton>
               </SidebarMenuItem>
@@ -180,15 +210,20 @@ export function AppSidebar() {
       </SidebarContent>
       {!branding.hide_powered_by && (
         <div className="px-4 py-1 text-center text-[10px] text-muted-foreground/30">
-          Powered by{' '}
-          <a
-            href="https://github.com/saltbo/zpan"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="no-underline hover:underline hover:text-muted-foreground/50 transition-colors"
-          >
-            ZPan
-          </a>
+          <Trans
+            i18nKey="common.poweredBy"
+            components={{
+              repo: (
+                // biome-ignore lint/a11y/useAnchorContent: Trans fills the anchor with the localized brand name
+                <a
+                  href="https://github.com/saltbo/zpan"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="no-underline hover:underline hover:text-muted-foreground/50 transition-colors"
+                />
+              ),
+            }}
+          />
         </div>
       )}
       <QuotaPanel enabled={!!session} />

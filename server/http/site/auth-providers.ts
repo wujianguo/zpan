@@ -1,8 +1,9 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
-import { requireAdmin } from '../../middleware/auth'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
 import type { Env } from '../../middleware/platform'
-import { deleteAuthProvider, listAuthProviders, upsertAuthProvider } from '../../usecases/site/auth-provider'
+import { deleteAuthProvider, listAuthProviderSettings, upsertAuthProvider } from '../../usecases/site/auth-provider'
 import { authRoute, errorResponse, jsonBody, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 
 // Full management shape. Public consumers receive the minimal provider projection
 // from configz instead.
@@ -28,6 +29,18 @@ const authProviderListSchema = z
     page: z.number().int(),
     pageSize: z.number().int(),
     callbackBaseUri: z.string(),
+    registeredApplications: z.array(
+      z.object({
+        clientId: z.string(),
+        name: z.string(),
+        uri: z.string().nullable(),
+        redirectUris: z.array(z.string()),
+        grantTypes: z.array(z.string()),
+        scopes: z.array(z.string()),
+        disabled: z.boolean(),
+        createdAt: z.string(),
+      }),
+    ),
   })
   .openapi('AuthProviderList')
 
@@ -41,27 +54,25 @@ const upsertSchema = z.object({
 })
 
 const listRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.AUTH_PROVIDERS_READ], siteRole: 'admin' },
   {
     operationId: 'listAuthProviders',
     summary: 'List auth providers',
     tags: ['Auth Providers'],
     method: 'get',
     path: '/',
-    middleware: [requireAdmin] as const,
     responses: { 200: jsonContent(authProviderListSchema, 'Auth providers') },
   },
 )
 
 const upsertRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.AUTH_PROVIDERS_UPDATE], siteRole: 'admin' },
   {
     operationId: 'upsertAuthProvider',
     summary: 'Create or update an auth provider',
     tags: ['Auth Providers'],
     method: 'put',
     path: '/{providerId}',
-    middleware: [requireAdmin] as const,
     request: { params: z.object({ providerId: z.string() }), ...jsonBody(upsertSchema) },
     responses: {
       200: jsonContent(authProviderSchema, 'Upserted auth provider'),
@@ -72,14 +83,13 @@ const upsertRoute = authRoute(
 )
 
 const deleteProviderRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.AUTH_PROVIDERS_DELETE], siteRole: 'admin' },
   {
     operationId: 'deleteAuthProvider',
     summary: 'Delete an auth provider',
     tags: ['Auth Providers'],
     method: 'delete',
     path: '/{providerId}',
-    middleware: [requireAdmin] as const,
     request: { params: z.object({ providerId: z.string() }) },
     responses: {
       204: { description: 'Deleted auth provider' },
@@ -97,11 +107,23 @@ function resolveAuthBaseUri(c: { get(key: 'platform'): Env['Variables']['platfor
 
 // Auth-provider management resource. Public enabled providers are projected by
 // /api/configz; every route here is admin-only.
-export const authProviders = new OpenAPIHono<Env>()
+export const authProviders = createRouter()
   .openapi(listRoute, async (c) => {
     const authOrigin = resolveAuthBaseUri(c)
-    const { items } = await listAuthProviders(c.get('deps'), { authOrigin })
-    return c.json({ items, total: items.length, page: 1, pageSize: items.length, callbackBaseUri: authOrigin }, 200)
+    const { items, registeredApplications } = await listAuthProviderSettings(c.get('deps'), c.get('platform').db, {
+      authOrigin,
+    })
+    return c.json(
+      {
+        items,
+        total: items.length,
+        page: 1,
+        pageSize: items.length,
+        callbackBaseUri: authOrigin,
+        registeredApplications,
+      },
+      200,
+    )
   })
   .openapi(upsertRoute, async (c) => {
     const authOrigin = resolveAuthBaseUri(c)

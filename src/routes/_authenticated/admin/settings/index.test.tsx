@@ -49,6 +49,9 @@ vi.mock('@/components/admin/branding-section', () => ({ BrandingSection: () => <
 vi.mock('@/components/admin/email-config-section', () => ({
   EmailConfigSection: () => <section>email-config</section>,
 }))
+vi.mock('@/components/admin/invite-codes-section', () => ({
+  InviteCodesSection: () => <section>invite-codes</section>,
+}))
 vi.mock('@/components/admin/image-domain-provider-section', () => ({
   ImageDomainProviderSection: () => <section>image-domain-provider</section>,
 }))
@@ -104,6 +107,7 @@ afterEach(() => {
   cleanup()
   vi.clearAllMocks()
   state.whiteLabel = true
+  state.settings.registration = { configuredMode: 'open', effectiveMode: 'open' }
 })
 
 describe('SettingsPage', () => {
@@ -127,6 +131,31 @@ describe('SettingsPage', () => {
       }),
     )
     expect(toast.success).toHaveBeenCalledWith('admin.settings.saved')
+  })
+
+  it('saves an emptied Public URL so the server clears it', async () => {
+    const view = renderSettingsPage()
+    openSection(view, 'admin.settings.identityTitle')
+    fireEvent.change(view.getByLabelText('admin.settings.sitePublicOrigin'), { target: { value: '' } })
+    fireEvent.click(view.getByRole('button', { name: 'common.save' }))
+
+    await waitFor(() =>
+      expect(updateSiteIdentity).toHaveBeenCalledWith({ name: 'ZPan', description: 'File hosting', publicUrl: '' }),
+    )
+    expect(toast.success).toHaveBeenCalledWith('admin.settings.saved')
+  })
+
+  it('shows the field error for a Public URL that is not an origin', async () => {
+    const view = renderSettingsPage()
+    openSection(view, 'admin.settings.identityTitle')
+    fireEvent.change(view.getByLabelText('admin.settings.sitePublicOrigin'), { target: { value: 'not a url' } })
+    fireEvent.click(view.getByRole('button', { name: 'common.save' }))
+
+    expect(
+      await view.findByText('Site URL must be an HTTP or HTTPS origin without a path, query, or fragment'),
+    ).toBeTruthy()
+    expect(updateSiteIdentity).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith('admin.settings.identityInvalid')
   })
 
   it('keeps Public URL editable when white-label fields are read-only', () => {
@@ -192,6 +221,32 @@ describe('SettingsPage', () => {
         minScore: null,
       }),
     )
+  })
+
+  it('shows invite code management when registration is invite-only [spec: invite-codes/admin-console-visibility]', () => {
+    state.settings.registration = { configuredMode: 'invite_only', effectiveMode: 'invite_only' }
+    const view = renderSettingsPage()
+    expect(view.getByText('invite-codes')).toBeTruthy()
+    expect(view.getByText('admin.settings.registrationHintInviteOnly')).toBeTruthy()
+    expect(view.getByText('admin.auth.registrationInviteOnly')).toBeTruthy()
+  })
+
+  it('shows invite code management when open registration falls back to invite-only without Pro', () => {
+    state.settings.registration = { configuredMode: 'open', effectiveMode: 'invite_only' }
+    expect(renderSettingsPage().getByText('invite-codes')).toBeTruthy()
+  })
+
+  it.each([
+    ['open', 'open'],
+    ['closed', 'closed'],
+  ])('hides invite code management when registration is %s', (configuredMode, effectiveMode) => {
+    state.settings.registration = { configuredMode, effectiveMode }
+    expect(renderSettingsPage().queryByText('invite-codes')).toBeNull()
+  })
+
+  it('offers no metadata scraping settings [spec: media-library/no-server-scraping]', () => {
+    const view = renderSettingsPage()
+    expect(view.container.textContent).not.toMatch(/scraping|tmdb/i)
   })
 
   it('shows email configuration on the settings page', () => {

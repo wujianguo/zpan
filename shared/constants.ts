@@ -83,3 +83,12 @@ export const FREE_SOCIAL_LOGIN_LIMIT = 1
 // Free plan allows up to this many downloaders per instance.
 // The 2nd downloader requires the downloaders_unlimited feature.
 export const FREE_DOWNLOADER_LIMIT = 1
+
+// Torrent bytes live under this reserved object-key prefix; a drive file
+// whose object is under it references a torrent, whose objects only eviction deletes
+// (ADR 0019).
+export const TORRENT_PREFIX = 'bt/'
+
+export function isTorrentKey(key: string): boolean {
+  return key.startsWith(TORRENT_PREFIX)
+}

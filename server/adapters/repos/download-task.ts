@@ -1,5 +1,6 @@
 import { toDownloadTaskListItem } from '@shared/download-task'
-import { downloadTaskRuntimeSchema } from '@shared/schemas'
+import { generateId } from '@shared/ids'
+import { type ActorType, downloadTaskRuntimeSchema } from '@shared/schemas'
 import type { DownloadTask, DownloadTaskRuntime } from '@shared/types'
 import {
   and,
@@ -18,8 +19,9 @@ import {
   type SQL,
   sql,
 } from 'drizzle-orm'
-import { downloaders, downloadTasks } from '../../db/schema'
+import { downloaders, downloadTasks, torrents } from '../../db/schema'
 import { executeWriteTransaction, executeWriteTransactionWithResults } from '../../db/transaction'
+import { fallbackActorAttribution } from '../../domain/actor-attribution'
 import { parseDownloadTaskEvents } from '../../domain/download-task-events'
 import type { Database } from '../../platform/interface'
 import {
@@ -87,7 +89,7 @@ function appendStatusEvent(
   },
 ): SQL {
   const appended = sql`json_insert(${events}, '$[#]', json_object(
-    'id', lower(hex(randomblob(16))),
+    'id', ${generateId()},
     'type', 'status_changed',
     'occurredAt', CAST(${input.now.getTime()} AS INTEGER),
     'attempt', CAST(${input.attempt} AS INTEGER),
@@ -122,7 +124,7 @@ function appendErrorEvent(
   },
 ): SQL {
   const appended = sql`json_insert(${events}, '$[#]', json_object(
-    'id', lower(hex(randomblob(16))),
+    'id', ${generateId()},
     'type', 'error_reported',
     'occurredAt', CAST(${input.now.getTime()} AS INTEGER),
     'attempt', CAST(${input.attempt} AS INTEGER),
@@ -141,9 +143,55 @@ function appendErrorEvent(
   return sql`CASE WHEN ${downloadTasks.errorMessage} IS NOT ${input.errorMessage} THEN ${appended} ELSE ${events} END`
 }
 
+// The download uploaded without scraping; the task carries on, so this is a
+// notice in the activity rather than the task's error.
+function appendScrapeSkippedEvent(
+  events: SQL,
+  input: { now: Date; attempt: SQL; category: SQL; downloaderId: SQL; runtime: SQL; billedBytes: SQL; reason: string },
+): SQL {
+  return sql`json_insert(${events}, '$[#]', json_object(
+    'id', ${generateId()},
+    'type', 'scrape_skipped',
+    'occurredAt', CAST(${input.now.getTime()} AS INTEGER),
+    'attempt', CAST(${input.attempt} AS INTEGER),
+    'reason', NULL,
+    'category', COALESCE(${input.category}, 'uncategorized'),
+    'downloaderId', ${input.downloaderId},
+    'transferredBytes', CASE
+      WHEN json_type(${input.runtime}, '$.progress.download.bytes') = 'integer'
+        THEN CAST(json_extract(${input.runtime}, '$.progress.download.bytes') AS INTEGER)
+      ELSE NULL
+    END,
+    'billedBytes', CAST(${input.billedBytes} AS INTEGER),
+    'errorCode', NULL,
+    'errorMessage', ${input.reason}
+  ))`
+}
+
+// The task was served by a torrent already on the instance: completed by instant transfer, or
+// joined to a download already in progress.
+function appendTorrentEvent(
+  events: SQL,
+  input: { type: 'cache_hit' | 'cache_joined'; now: Date; attempt: SQL; category: SQL; billedBytes: SQL },
+): SQL {
+  return sql`json_insert(${events}, '$[#]', json_object(
+    'id', ${generateId()},
+    'type', ${input.type},
+    'occurredAt', CAST(${input.now.getTime()} AS INTEGER),
+    'attempt', CAST(${input.attempt} AS INTEGER),
+    'reason', NULL,
+    'category', COALESCE(${input.category}, 'uncategorized'),
+    'downloaderId', NULL,
+    'transferredBytes', NULL,
+    'billedBytes', CAST(${input.billedBytes} AS INTEGER),
+    'errorCode', NULL,
+    'errorMessage', NULL
+  ))`
+}
+
 function appendCleanupEvent(events: SQL, type: 'cleanup_requested' | 'cleanup_completed', now: Date): SQL {
   return sql`json_insert(${events}, '$[#]', json_object(
-    'id', lower(hex(randomblob(16))),
+    'id', ${generateId()},
     'type', ${type},
     'occurredAt', CAST(${now.getTime()} AS INTEGER),
     'attempt', CAST(${downloadTasks.attempt} AS INTEGER),
@@ -202,6 +250,9 @@ function toRecord(row: DownloadTaskRow): DownloadTaskRecord {
     id: row.id,
     orgId: row.orgId,
     createdByUserId: row.createdByUserId,
+    requestedByActorType: row.requestedByActorType as DownloadTaskRecord['requestedByActorType'],
+    requestedByActorRef: row.requestedByActorRef,
+    requestedByActorIssuer: row.requestedByActorIssuer,
     sourceType: row.sourceType,
     sourceUri: row.sourceUri,
     displayName: row.displayName,
@@ -233,15 +284,28 @@ function toRecord(row: DownloadTaskRow): DownloadTaskRecord {
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,
     deletedAt: row.deletedAt,
+    infoHash: row.infoHash,
+    torrentId: row.torrentId,
+    torrentRole: row.torrentRole as DownloadTaskRecord['torrentRole'],
+    listOnly: row.listOnly,
   }
 }
 
 function toDownloadTask(row: DownloadTaskRow, control?: { action: 'delete'; requestedAt: string }): DownloadTask {
   const runtime = parseTaskRuntime(row.runtime)
+  const requestedBy =
+    row.requestedByActorType && row.requestedByActorRef
+      ? fallbackActorAttribution({
+          type: row.requestedByActorType as ActorType,
+          ref: row.requestedByActorRef,
+          issuer: row.requestedByActorIssuer,
+        })
+      : null
   return {
     id: row.id,
     orgId: row.orgId,
     createdBy: row.createdByUserId,
+    requestedBy,
     spec: {
       source: {
         type: row.sourceType as DownloadTask['spec']['source']['type'],
@@ -250,6 +314,7 @@ function toDownloadTask(row: DownloadTaskRow, control?: { action: 'delete'; requ
       destination: {
         folder: row.targetFolder,
         name: row.displayName,
+        listOnly: row.listOnly,
       },
       labels: {
         category: row.category,
@@ -260,7 +325,11 @@ function toDownloadTask(row: DownloadTaskRow, control?: { action: 'delete'; requ
       state: row.status as DownloadTask['status']['state'],
       attempt: row.attempt,
       assignment: row.assignedDownloaderId
-        ? { downloaderId: row.assignedDownloaderId, assignedAt: row.assignedAt?.toISOString() ?? null }
+        ? {
+            downloaderId: row.assignedDownloaderId,
+            assignedAt: row.assignedAt?.toISOString() ?? null,
+            executor: fallbackActorAttribution({ type: 'device', ref: row.assignedDownloaderId, issuer: null }),
+          }
         : null,
       progress: runtime?.progress ?? emptyTaskProgress(),
       billing: {
@@ -287,6 +356,9 @@ function toDownloadTask(row: DownloadTaskRow, control?: { action: 'delete'; requ
     createdAt: row.createdAt.toISOString(),
   }
 }
+
+// A task waiting for another task's torrent download is not assignable.
+const notJoined = sql`${downloadTasks.torrentRole} IS NOT 'join'`
 
 export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
   async function findRow(id: string): Promise<DownloadTaskRow | null> {
@@ -360,6 +432,9 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
         id: input.id,
         orgId: input.orgId,
         createdByUserId: input.createdByUserId,
+        requestedByActorType: input.requestedByActorType ?? 'user',
+        requestedByActorRef: input.requestedByActorRef ?? input.createdByUserId,
+        requestedByActorIssuer: input.requestedByActorIssuer ?? null,
         sourceType: input.sourceType,
         sourceUri: input.sourceUri,
         displayName: input.displayName,
@@ -368,6 +443,8 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
         tags: JSON.stringify(input.tags),
         assignedDownloaderId: input.assignedDownloaderId,
         status: input.status,
+        infoHash: input.infoHash ?? null,
+        listOnly: input.listOnly ?? false,
         events: JSON.stringify([
           {
             id: `initial:${input.id}`,
@@ -437,6 +514,36 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
     async findRecord(id) {
       const row = await findRow(id)
       return row ? toRecord(row) : null
+    },
+
+    async findRecords(ids) {
+      const unique = [...new Set(ids)]
+      const found: DownloadTaskRecord[] = []
+      // D1 binds at most 100 parameters per statement.
+      for (let i = 0; i < unique.length; i += 90) {
+        const rows = await db
+          .select()
+          .from(downloadTasks)
+          .where(and(inArray(downloadTasks.id, unique.slice(i, i + 90)), isNull(downloadTasks.deletedAt)))
+        found.push(...rows.map(toRecord))
+      }
+      return found
+    },
+
+    async findInfoHashBySourceUri(orgId, sourceUri) {
+      const rows = await db
+        .select({ infoHash: downloadTasks.infoHash })
+        .from(downloadTasks)
+        .where(
+          and(
+            eq(downloadTasks.orgId, orgId),
+            eq(downloadTasks.sourceUri, sourceUri),
+            isNotNull(downloadTasks.infoHash),
+          ),
+        )
+        .orderBy(desc(downloadTasks.createdAt))
+        .limit(1)
+      return rows[0]?.infoHash ?? null
     },
 
     async listPendingCleanup(downloaderId, limit) {
@@ -587,9 +694,24 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
           errorMessage: fields.errorMessage,
         })
       }
+      const { scrapeSkippedReason, torrentEvent, ...columns } = fields
+      if (torrentEvent) {
+        events = appendTorrentEvent(events, { type: torrentEvent, now, attempt, category, billedBytes })
+      }
+      if (scrapeSkippedReason) {
+        events = appendScrapeSkippedEvent(events, {
+          now,
+          attempt,
+          category,
+          downloaderId,
+          runtime,
+          billedBytes,
+          reason: scrapeSkippedReason,
+        })
+      }
       const update = db
         .update(downloadTasks)
-        .set({ ...fields, events })
+        .set({ ...columns, events })
         .where(and(eq(downloadTasks.id, id), isNull(downloadTasks.deletedAt)))
       const statusChanged = fields.status !== undefined && fields.status !== row.status
       await executeWriteTransaction(db, [
@@ -606,12 +728,14 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
       ])
     },
 
-    async claimQueued(id, downloaderId, now) {
+    async claimQueued(id, downloaderId, now, options = {}) {
       const row = await findRow(id)
       if (!row || row.status !== 'queued' || row.assignedDownloaderId !== null) return false
+      if (row.torrentRole === 'join') return false
       const update = db
         .update(downloadTasks)
         .set({
+          ...(options.torrentRole === undefined ? {} : { torrentRole: options.torrentRole }),
           status: 'assigned',
           assignedDownloaderId: downloaderId,
           assignedAt: now,
@@ -626,6 +750,7 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
             eq(downloadTasks.status, 'queued'),
             isNull(downloadTasks.assignedDownloaderId),
             isNull(downloadTasks.deletedAt),
+            notJoined,
           ),
         )
         .returning({ id: downloadTasks.id })
@@ -693,7 +818,96 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
       const rows = await db
         .select()
         .from(downloadTasks)
-        .where(and(eq(downloadTasks.status, 'queued'), isNull(downloadTasks.deletedAt)))
+        .where(and(eq(downloadTasks.status, 'queued'), isNull(downloadTasks.deletedAt), notJoined))
+        .orderBy(asc(downloadTasks.createdAt))
+        .limit(limit)
+      return rows.map(toRecord)
+    },
+
+    async listByCreator(params) {
+      const where = and(
+        eq(downloadTasks.orgId, params.orgId),
+        eq(downloadTasks.createdByUserId, params.userId),
+        inArray(downloadTasks.sourceType, [...params.sourceTypes]),
+        isNull(downloadTasks.deletedAt),
+      )
+      const [rows, counts] = await Promise.all([
+        db
+          .select()
+          .from(downloadTasks)
+          .where(where)
+          .orderBy(desc(downloadTasks.createdAt), desc(downloadTasks.id))
+          .limit(params.limit)
+          .offset(params.offset),
+        db.select({ total: sql<number>`COUNT(*)` }).from(downloadTasks).where(where),
+      ])
+      return { items: rows.map(toRecord), total: Number(counts[0]?.total ?? 0) }
+    },
+
+    async findLatestByInfoHash(params) {
+      const rows = await db
+        .select()
+        .from(downloadTasks)
+        .where(
+          and(
+            eq(downloadTasks.orgId, params.orgId),
+            eq(downloadTasks.createdByUserId, params.userId),
+            eq(downloadTasks.infoHash, params.infoHash),
+            notInArray(downloadTasks.status, [...params.excludeStatuses]),
+            isNull(downloadTasks.deletedAt),
+          ),
+        )
+        .orderBy(desc(downloadTasks.createdAt), desc(downloadTasks.id))
+        .limit(1)
+      return rows[0] ? toRecord(rows[0]) : null
+    },
+
+    async listByTorrent(torrentId, role, statuses) {
+      const rows = await db
+        .select()
+        .from(downloadTasks)
+        .where(
+          and(
+            eq(downloadTasks.torrentId, torrentId),
+            eq(downloadTasks.torrentRole, role),
+            inArray(downloadTasks.status, statuses),
+            isNull(downloadTasks.deletedAt),
+          ),
+        )
+        .orderBy(asc(downloadTasks.createdAt))
+      return rows.map(toRecord)
+    },
+
+    async listSettledJoins(limit) {
+      const rows = await db
+        .select()
+        .from(downloadTasks)
+        .where(
+          and(
+            eq(downloadTasks.status, 'queued'),
+            eq(downloadTasks.torrentRole, 'join'),
+            isNull(downloadTasks.deletedAt),
+            // Still pending: verifying, or downloading by a task that is still filling it.
+            sql`NOT EXISTS (
+              SELECT 1 FROM ${torrents}
+              WHERE ${torrents.id} = ${downloadTasks.torrentId}
+                AND (
+                  ${torrents.status} = 'verifying'
+                  OR (
+                    ${torrents.status} = 'downloading'
+                    AND EXISTS (
+                      SELECT 1 FROM download_tasks AS filler
+                      WHERE filler.id = ${torrents.sourceTaskId}
+                        AND filler.torrent_id = ${torrents.id}
+                        AND filler.torrent_role = 'fill'
+                        AND filler.deleted_at IS NULL
+                        AND filler.status NOT IN ('completed', 'failed', 'canceled')
+                    )
+                  )
+                )
+            )`,
+          ),
+        )
         .orderBy(asc(downloadTasks.createdAt))
         .limit(limit)
       return rows.map(toRecord)
@@ -743,7 +957,7 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
     },
 
     async resolveControlAssignedToMany(downloaderIds, now) {
-      if (downloaderIds.length === 0) return
+      if (downloaderIds.length === 0) return []
       // A canceling task whose downloader vanished is effectively canceled.
       const cancelingWhere = and(
         inArray(downloadTasks.assignedDownloaderId, downloaderIds),
@@ -787,6 +1001,7 @@ export function createDownloadTaskRepo(db: Database): DownloadTaskRepo {
         pausingUpdate,
         ...changeQueries(pausingTargets, now, 'paused'),
       ])
+      return cancelingTargets
     },
 
     async clearStaleSeedingRuntime(leaseCutoff, now) {

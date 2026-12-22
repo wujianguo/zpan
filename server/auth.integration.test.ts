@@ -1,14 +1,21 @@
+import { createHash } from 'node:crypto'
+import { AuthorizationScope } from '@shared/authorization'
+import { BASE62_PATTERN } from '@shared/ids'
+import { WORKSPACE_AUTHORIZATION_DETAIL_TYPE } from '@shared/oauth'
 import { isPersonalOrgLike } from '@shared/org-slugs'
+import { deriveDpopAth } from 'better-auth/oauth2'
 import { eq } from 'drizzle-orm'
+import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createInviteRepo } from './adapters/repos/invite.js'
 import { createSiteInvitationRepo } from './adapters/repos/site-invitations.js'
 import { createApp } from './app.js'
-import { createAuth } from './auth.js'
+import { createAuth, officialWorkersPreviewOrigin } from './auth.js'
 import * as authSchema from './db/auth-schema.js'
 import * as schema from './db/schema.js'
 import { inviteCodes, siteInvitations } from './db/schema.js'
-import { createTestApp, seedProLicense } from './test/setup.js'
+import { auditActor } from './middleware/audit-actor.js'
+import { adminHeaders, createTestApp, seedProLicense } from './test/setup.js'
 
 type TestCtx = Awaited<ReturnType<typeof createTestApp>>
 
@@ -66,6 +73,83 @@ async function personalOrgForUser(ctx: TestCtx, userId: string): Promise<string>
 }
 
 describe('registration gate — first user always allowed', () => {
+  it('Better Auth persists only Base62 database IDs and session tokens', async () => {
+    const ctx = await createTestApp()
+    const response = await signUp(ctx, 'base62-contract@example.com')
+    expect(response.status).toBe(200)
+    const cookie = response.headers.getSetCookie().join('; ')
+    expect(cookie).toBeTruthy()
+    const createdOrganization = await ctx.app.request('/api/auth/organization/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie!, Origin: 'http://localhost:3000' },
+      body: JSON.stringify({ name: 'Base62 Team', slug: 'base62-team', metadata: { type: 'team' } }),
+    })
+    expect(createdOrganization.status).toBe(200)
+    const organization = (await createdOrganization.json()) as { id: string }
+    const createdInvitation = await ctx.app.request('/api/auth/organization/invite-member', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie!, Origin: 'http://localhost:3000' },
+      body: JSON.stringify({
+        email: 'base62-invitee@example.com',
+        role: 'member',
+        organizationId: organization.id,
+      }),
+    })
+    expect(createdInvitation.status).toBe(200)
+    const [invitation] = await ctx.db.select({ id: authSchema.invitation.id }).from(authSchema.invitation)
+    expect(invitation).toBeTruthy()
+
+    const inviteeResponse = await signUp(ctx, 'base62-invitee@example.com')
+    expect(inviteeResponse.status).toBe(200)
+    const invitee = (await inviteeResponse.clone().json()) as { user: { id: string } }
+    await ctx.db.update(authSchema.user).set({ emailVerified: true }).where(eq(authSchema.user.id, invitee.user.id))
+    const inviteeSignIn = await ctx.app.request('/api/auth/sign-in/email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'base62-invitee@example.com', password: 'password123456' }),
+    })
+    expect(inviteeSignIn.status).toBe(200)
+    const inviteeCookie = inviteeSignIn.headers.getSetCookie().join('; ')
+    const acceptedInvitation = await ctx.app.request('/api/auth/organization/accept-invitation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: inviteeCookie, Origin: 'http://localhost:3000' },
+      body: JSON.stringify({ invitationId: invitation.id }),
+    })
+    expect(acceptedInvitation.status).toBe(200)
+
+    const values = [
+      ...(await ctx.db.select({ id: authSchema.user.id }).from(authSchema.user)),
+      ...(await ctx.db.select({ id: authSchema.account.id }).from(authSchema.account)),
+      ...(await ctx.db.select({ id: authSchema.organization.id }).from(authSchema.organization)),
+      ...(await ctx.db.select({ id: authSchema.member.id }).from(authSchema.member)),
+      ...(await ctx.db.select({ id: authSchema.invitation.id }).from(authSchema.invitation)),
+      ...(await ctx.db.select({ id: authSchema.session.id }).from(authSchema.session)),
+    ]
+    expect(values.length).toBeGreaterThan(0)
+    for (const { id } of values) expect(id).toMatch(BASE62_PATTERN)
+    for (const { token } of await ctx.db.select({ token: authSchema.session.token }).from(authSchema.session)) {
+      expect(token).toMatch(BASE62_PATTERN)
+    }
+  })
+
+  it('creates only Base62 API keys and rejects punctuation in caller prefixes', async () => {
+    const ctx = await createTestApp()
+    await signUp(ctx, 'base62-api-key@example.com')
+    const [user] = await ctx.db.select({ id: authSchema.user.id }).from(authSchema.user)
+    const api = ctx.auth.api as unknown as {
+      createApiKey(input: { body: Record<string, unknown> }): Promise<{ key: string }>
+    }
+
+    const created = await api.createApiKey({
+      body: { configId: 'webdav', userId: user.id, prefix: 'ZPan' },
+    })
+    expect(created.key).toMatch(BASE62_PATTERN)
+    expect(created.key).toHaveLength(68)
+    await expect(
+      api.createApiKey({ body: { configId: 'webdav', userId: user.id, prefix: 'zpan_key-' } }),
+    ).rejects.toThrow('API key prefixes must contain only ASCII letters and digits')
+  })
+
   it('first user can register when auth_signup_mode is closed', async () => {
     const ctx = await createTestApp()
     await ctx.db.insert(schema.systemOptions).values({ key: 'auth_signup_mode', value: 'closed' })
@@ -158,6 +242,7 @@ describe('registration gate — closed mode', () => {
       .where(eq(authSchema.user.email, 'first@example.com'))
       .limit(1)
     const invitation = await createSiteInvitationRepo(ctx.db).createSiteInvitation(admin.id, 'invited@example.com')
+    if (typeof invitation === 'string') throw new Error(invitation)
 
     const res = await signUp(ctx, 'invited@example.com', { siteInvitationToken: invitation.token })
 
@@ -174,6 +259,7 @@ describe('registration gate — closed mode', () => {
       .where(eq(authSchema.user.email, 'first@example.com'))
       .limit(1)
     const invitation = await createSiteInvitationRepo(ctx.db).createSiteInvitation(admin.id, 'invited@example.com')
+    if (typeof invitation === 'string') throw new Error(invitation)
 
     const res = await signUp(ctx, 'invited@example.com', { siteInvitationToken: invitation.token })
     const body = (await res.json()) as { user: { id: string } }
@@ -197,6 +283,7 @@ describe('registration gate — closed mode', () => {
       .where(eq(authSchema.user.email, 'first@example.com'))
       .limit(1)
     const invitation = await createSiteInvitationRepo(ctx.db).createSiteInvitation(admin.id, 'invited@example.com')
+    if (typeof invitation === 'string') throw new Error(invitation)
 
     const res = await signUp(ctx, 'other@example.com', { siteInvitationToken: invitation.token })
 
@@ -225,7 +312,7 @@ describe('registration gate — invite_only mode', () => {
     const ctx = await createTestApp()
     await ctx.db.insert(schema.systemOptions).values({ key: 'auth_signup_mode', value: 'invite_only' })
     await signUp(ctx, 'first@example.com')
-    const res = await signUp(ctx, 'badinvite@example.com', { inviteCode: 'BADCODE1' })
+    const res = await signUp(ctx, 'badinvite@example.com', { inviteCode: 'BADCODE001' })
     expect(res.status).not.toBe(200)
   })
 
@@ -524,9 +611,117 @@ describe('buildVerificationEmailHtml — via send-verification-email with email_
   })
 })
 
+describe('verify-email link — callbackURL encoding in the sent email', () => {
+  function extractVerifyLink(html: string): URL {
+    const href = html.match(/href="([^"]+)"/)?.[1]
+    if (!href) throw new Error(`No verification link in email HTML: ${html}`)
+    return new URL(href)
+  }
+
+  // Raw search bytes, so percent-encoding (%2F vs %252F) is observable.
+  function rawCallbackParam(link: URL): string | null {
+    return link.search.slice(1).match(/(?:^|&)callbackURL=([^&]*)/)?.[1] ?? null
+  }
+
+  function captureEmailHtml(): { get: () => string; clear: () => void } {
+    let html = ''
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        html = JSON.parse(init?.body as string).html
+        return { ok: true }
+      }),
+    )
+    return {
+      get: () => html,
+      clear: () => {
+        html = ''
+      },
+    }
+  }
+
+  it('sign-up encodes a plain absolute callbackURL once (no %252F)', async () => {
+    const ctx = await createTestApp()
+    const email = captureEmailHtml()
+    await configureRequiredEmailVerification(ctx)
+
+    await signUp(ctx, 'signup-abs@example.com', { callbackURL: 'http://localhost:3000/files' })
+
+    const link = extractVerifyLink(email.get())
+    expect(link.pathname).toBe('/api/auth/verify-email')
+    expect(rawCallbackParam(link)).toBe('http%3A%2F%2Flocalhost%3A3000%2Ffiles')
+    expect(link.search).not.toContain('%252F')
+  })
+
+  it('sign-in re-send double-encodes the path slash when the callbackURL carries a pre-encoded slash', async () => {
+    const ctx = await createTestApp()
+    const email = captureEmailHtml()
+    await configureRequiredEmailVerification(ctx)
+
+    await signUp(ctx, 'collision@example.com', { callbackURL: 'http://localhost:3000/files' })
+    email.clear()
+    const signInRes = await ctx.app.request('/api/auth/sign-in/email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' },
+      body: JSON.stringify({
+        email: 'collision@example.com',
+        password: 'password123456',
+        callbackURL: 'http://localhost:3000/%2Ffiles',
+      }),
+    })
+    expect(signInRes.status).toBe(403)
+    expect(await signInRes.json()).toMatchObject({ code: 'EMAIL_NOT_VERIFIED' })
+
+    expect(rawCallbackParam(extractVerifyLink(email.get()))).toBe('http%3A%2F%2Flocalhost%3A3000%2F%252Ffiles')
+  })
+
+  it('a relative callbackURL encodes once and the verify-email redirect lands on /files', async () => {
+    const ctx = await createTestApp()
+    const email = captureEmailHtml()
+    await configureRequiredEmailVerification(ctx)
+
+    await signUp(ctx, 'relative@example.com', { callbackURL: '/files' })
+    email.clear()
+    const signInRes = await ctx.app.request('/api/auth/sign-in/email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' },
+      body: JSON.stringify({
+        email: 'relative@example.com',
+        password: 'password123456',
+        callbackURL: '/files',
+      }),
+    })
+    expect(signInRes.status).toBe(403)
+    expect(await signInRes.json()).toMatchObject({ code: 'EMAIL_NOT_VERIFIED' })
+
+    const link = extractVerifyLink(email.get())
+    const raw = rawCallbackParam(link)
+    expect(raw).toBe('%2Ffiles')
+    expect(decodeURIComponent(raw ?? '')).toBe('/files')
+
+    const verifyRes = await ctx.app.request(`${link.pathname}${link.search}`, {
+      headers: { Origin: 'http://localhost:3000' },
+    })
+    expect(verifyRes.status).toBe(302)
+    expect(verifyRes.headers.get('Location')).toBe('/files')
+  })
+})
+
 describe('loadProviderConfigs — createAuth with OIDC provider pre-configured', () => {
   it('createAuth succeeds when a valid enabled OIDC provider config is present', async () => {
     const ctx = await createTestApp()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://auth.example.com/authorize',
+          token_endpoint: 'https://auth.example.com/token',
+          userinfo_endpoint: 'https://auth.example.com/userinfo',
+          jwks_uri: 'https://auth.example.com/jwks',
+        }),
+      ),
+    )
     const oidcConfig = JSON.stringify({
       providerId: 'my-oidc',
       type: 'oidc',
@@ -666,7 +861,7 @@ describe('loadProviderConfigs — builtin social provider resolution', () => {
     expect(res.status).not.toBe(200)
   })
 
-  it('createAuth runs exactly one DB query during init (no per-provider I/O)', async () => {
+  it('createAuth initializes provider config and OAuth resources without scanning OAuth clients', async () => {
     const ctx = await createTestApp()
     let selectCalls = 0
     const countingDb = new Proxy(ctx.db, {
@@ -677,7 +872,25 @@ describe('loadProviderConfigs — builtin social provider resolution', () => {
       },
     })
     await createAuth(countingDb as typeof ctx.db, 'test-secret', 'http://localhost:3000')
-    expect(selectCalls).toBe(1)
+    expect(selectCalls).toBe(3)
+  })
+
+  it('refreshes configured OAuth resource scopes on an existing database', async () => {
+    const ctx = await createTestApp()
+    const identifier = 'http://localhost:3000/api'
+    await ctx.db
+      .update(authSchema.oauthResource)
+      .set({ allowedScopes: JSON.stringify(['openid', 'offline_access']) })
+      .where(eq(authSchema.oauthResource.identifier, identifier))
+
+    await createAuth(ctx.platform, 'test-secret', 'http://localhost:3000')
+
+    const [resource] = await ctx.db
+      .select({ allowedScopes: authSchema.oauthResource.allowedScopes })
+      .from(authSchema.oauthResource)
+      .where(eq(authSchema.oauthResource.identifier, identifier))
+      .limit(1)
+    expect(JSON.parse(resource?.allowedScopes ?? '[]')).toContain(AuthorizationScope.WORKSPACES_DISCOVER)
   })
 
   it('createAuth resolves better-auth $context before returning', async () => {
@@ -694,32 +907,861 @@ describe('loadProviderConfigs — builtin social provider resolution', () => {
   })
 })
 
-describe('Agent OAuth consent guards', () => {
-  it('issues an authorization code after full consent for the managed PKCE client', async () => {
+describe('Cloudflare Workers preview auth origins', () => {
+  const configuredOrigin = 'https://zpan-staging.saltbo.workers.dev'
+  const commitOrigin = 'https://99dc50ae-zpan.saltbo.workers.dev'
+  const branchOrigin = 'https://feat-x402-paid-agent-uploads-zpan.saltbo.workers.dev'
+
+  it('accepts official commit and branch aliases on the same cached auth instance', async () => {
     const ctx = await createTestApp()
-    const previewOrigin = 'https://preview-zpan.example.com'
-    const auth = await createAuth(ctx.platform, 'test-secret', 'https://zpan-staging.example.com', [previewOrigin])
+    const auth = await createAuth(ctx.platform, 'test-secret', configuredOrigin, [configuredOrigin])
     const app = createApp(ctx.platform, auth)
-    const signUpResponse = await signUp({ ...ctx, app }, 'agent-oauth-consent@example.com')
+    const email = `preview-${Date.now()}@example.com`
+    const password = 'password123456'
+    const signUp = await app.request(`${configuredOrigin}/api/auth/sign-up/email`, {
+      method: 'POST',
+      headers: { Origin: configuredOrigin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Preview User', email, password }),
+    })
+    expect(signUp.status).toBe(200)
+
+    for (const origin of [commitOrigin, branchOrigin]) {
+      const signIn = await app.request(`${origin}/api/auth/sign-in/email`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, callbackURL: `${origin}/files` }),
+      })
+      expect(signIn.status, await signIn.clone().text()).toBe(200)
+    }
+  })
+
+  it('reads a session without signing an implicit JWT', async () => {
+    const ctx = await createTestApp()
+    await ctx.auth.api.getJwks()
+    await signUp(ctx, 'preview-session@example.com')
+    const [session] = await ctx.db.select({ token: authSchema.session.token }).from(authSchema.session).limit(1)
+    if (!session) throw new Error('sign-up did not create a session')
+
+    const previewAuth = await createAuth(
+      ctx.platform,
+      'different-preview-secret-that-is-at-least-32-bytes',
+      configuredOrigin,
+      [configuredOrigin],
+    )
+    const previewApp = createApp(ctx.platform, previewAuth)
+    const response = await previewApp.request(`${commitOrigin}/api/auth/get-session`, {
+      headers: { Authorization: `Bearer ${session.token}` },
+    })
+
+    expect(response.status, await response.clone().text()).toBe(200)
+    expect(response.headers.has('set-auth-jwt')).toBe(false)
+    await expect(response.json()).resolves.toMatchObject({ user: { email: 'preview-session@example.com' } })
+  })
+
+  it('rejects unrelated workers.dev origins', async () => {
+    const ctx = await createTestApp()
+    const auth = await createAuth(ctx.platform, 'test-secret', configuredOrigin, [configuredOrigin])
+    const app = createApp(ctx.platform, auth)
+    const origin = 'https://unrelated-worker.other-account.workers.dev'
+    const signIn = await app.request(`${origin}/api/auth/sign-in/email`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'nobody@example.com', password: 'password123456', callbackURL: `${origin}/files` }),
+    })
+
+    expect(signIn.status).toBe(403)
+  })
+})
+
+describe('OAuth consent guards', () => {
+  it('rejects malformed dynamic registration JSON without trusting its origin', async () => {
+    const ctx = await createTestApp()
+    const response = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{',
+    })
+
+    expect(response.status).toBeGreaterThanOrEqual(400)
+  })
+
+  it('rejects invalid dynamic registration URLs without trusting their origin', async () => {
+    const ctx = await createTestApp()
+    const response = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Invalid Resource Broker',
+        redirect_uris: ['not-a-url'],
+        grant_types: [
+          'authorization_code',
+          'refresh_token',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+        ],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        jwks_uri: 'also-not-a-url',
+      }),
+    })
+
+    expect(response.status).toBeGreaterThanOrEqual(400)
+  })
+
+  it('does not trust malformed Workers preview origins', () => {
+    expect(officialWorkersPreviewOrigin('https://zpan-staging.account.workers.dev', 'not-a-url')).toBeNull()
+  })
+
+  it('publishes the external resource discovery contract at the exact API URL', async () => {
+    const ctx = await createTestApp()
+    const resource = await ctx.app.request('http://localhost:3000/api')
+    const metadata = await ctx.app.request('http://localhost:3000/.well-known/oauth-protected-resource/api')
+    const authorizationServer = await ctx.app.request(
+      'http://localhost:3000/.well-known/oauth-authorization-server/api/auth',
+    )
+
+    expect(resource.status).toBe(200)
+    expect(resource.headers.get('link')).toBe(
+      [
+        '</api/openapi.json>; rel="service-desc"; type="application/openapi+json"',
+        '</api/workflows.arazzo.json>; rel="describedby"; type="application/vnd.oai.workflows+json"',
+      ].join(', '),
+    )
+    await expect(metadata.json()).resolves.toMatchObject({
+      resource: 'http://localhost:3000/api',
+      authorization_servers: ['http://localhost:3000/api/auth'],
+    })
+    await expect(authorizationServer.json()).resolves.toMatchObject({
+      registration_endpoint: 'http://localhost:3000/api/auth/oauth2/register',
+      authorization_details_catalog_endpoint: 'http://localhost:3000/api/auth/oauth2/authorization-details/catalog',
+      authorization_details_catalog_scope: AuthorizationScope.WORKSPACES_DISCOVER,
+      authorization_details_catalog_version: 1,
+      grant_types_supported: expect.arrayContaining([
+        'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        'urn:ietf:params:oauth:grant-type:token-exchange',
+      ]),
+      dpop_signing_alg_values_supported: expect.any(Array),
+    })
+  })
+
+  it('dynamically registers an external resource client without hard-coded identity', async () => {
+    const ctx = await createTestApp()
+    const res = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'External Resource Broker',
+        redirect_uris: ['https://broker.example.com/api/account-connections/oauth/callback'],
+        grant_types: [
+          'authorization_code',
+          'refresh_token',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+        ],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access',
+        jwks_uri: 'https://broker.example.com/api/auth/jwks',
+        authorization_details_types: [WORKSPACE_AUTHORIZATION_DETAIL_TYPE],
+      }),
+    })
+    const body = (await res.json()) as Record<string, unknown>
+
+    expect(res.status, JSON.stringify(body)).toBe(201)
+    expect(body).toMatchObject({
+      client_id: expect.any(String),
+      client_secret: expect.any(String),
+      registration_access_token: expect.stringMatching(/^[A-Za-z0-9]{43}$/),
+      registration_client_uri: expect.stringMatching(/^http:\/\/localhost:3000\/api\/auth\/oauth2\/register\//),
+      token_endpoint_auth_method: 'client_secret_basic',
+      authorization_details_types: [WORKSPACE_AUTHORIZATION_DETAIL_TYPE],
+    })
+    expect(res.headers.get('Cache-Control')).toBe('no-store')
+    expect(String(body.scope).split(' ')).toEqual(
+      expect.arrayContaining(['openid', 'offline_access', 'workspaces:discover', 'objects:read']),
+    )
+
+    const applicationsResponse = await ctx.app.request('/api/site/auth-providers', {
+      headers: await adminHeaders(ctx.app),
+    })
+    const applications = (await applicationsResponse.json()) as {
+      registeredApplications: Array<{ clientId: string; name: string }>
+    }
+    expect(applicationsResponse.status).toBe(200)
+    expect(applications.registeredApplications).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          clientId: body.client_id,
+          name: 'External Resource Broker',
+        }),
+      ]),
+    )
+  })
+
+  it('allows loopback HTTP JWKS metadata for local dynamic registration', async () => {
+    const ctx = await createTestApp()
+    const res = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Local External Resource Broker',
+        // RFC 8252 §7.3: plain-HTTP loopback redirects belong to native clients.
+        application_type: 'native',
+        redirect_uris: ['http://localhost:4179/api/account-connections/oauth/callback'],
+        grant_types: [
+          'authorization_code',
+          'refresh_token',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+        ],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access',
+        jwks_uri: 'http://localhost:4179/api/auth/jwks',
+        authorization_details_types: [WORKSPACE_AUTHORIZATION_DETAIL_TYPE],
+      }),
+    })
+
+    expect(res.status, await res.clone().text()).toBe(201)
+  })
+
+  it('rejects loopback HTTP JWKS metadata on a non-loopback server', async () => {
+    const ctx = await createTestApp()
+    const origin = 'https://drive.example.com'
+    const auth = await createAuth(ctx.platform, 'test-secret', origin, [origin])
+    const app = createApp(ctx.platform, auth)
+    const res = await app.request(`${origin}/api/auth/oauth2/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Unsafe Loopback Broker',
+        redirect_uris: ['https://broker.example.com/api/account-connections/oauth/callback'],
+        grant_types: [
+          'authorization_code',
+          'refresh_token',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+        ],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access',
+        jwks_uri: 'http://localhost:4179/api/auth/jwks',
+        authorization_details_types: [WORKSPACE_AUTHORIZATION_DETAIL_TYPE],
+      }),
+    })
+
+    expect(res.status).toBe(400)
+    await expect(res.json()).resolves.toMatchObject({
+      error: 'invalid_client_metadata',
+      error_description: 'jwks_uri must use HTTPS',
+    })
+  })
+
+  it('reads, replaces, and deletes a dynamic client through its RFC 7592 configuration endpoint', async () => {
+    const ctx = await createTestApp()
+    const registration = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Managed Broker',
+        redirect_uris: ['https://broker.example.com/oauth/callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access',
+      }),
+    })
+    const registered = (await registration.json()) as {
+      client_id: string
+      client_secret: string
+      registration_access_token: string
+      registration_client_uri: string
+    }
+    const authorization = { Authorization: `Bearer ${registered.registration_access_token}` }
+    const [storedManagementCredential] = await ctx.db.select().from(authSchema.oauthClientRegistration)
+    expect(storedManagementCredential).toMatchObject({ clientId: registered.client_id })
+    expect(storedManagementCredential?.tokenHash).not.toBe(registered.registration_access_token)
+
+    const unauthenticated = await ctx.app.request(registered.registration_client_uri)
+    expect(unauthenticated.status).toBe(401)
+    expect(unauthenticated.headers.get('WWW-Authenticate')).toContain('invalid_token')
+
+    const read = await ctx.app.request(registered.registration_client_uri, { headers: authorization })
+    expect(read.status).toBe(200)
+    const current = (await read.json()) as Record<string, unknown>
+    expect(current).toMatchObject({
+      client_id: registered.client_id,
+      client_name: 'Managed Broker',
+      registration_access_token: registered.registration_access_token,
+      registration_client_uri: registered.registration_client_uri,
+    })
+    expect(current).not.toHaveProperty('client_secret')
+
+    const update = await ctx.app.request(registered.registration_client_uri, {
+      method: 'PUT',
+      headers: { ...authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: registered.client_id,
+        client_secret: registered.client_secret,
+        client_name: 'Managed Broker v2',
+        redirect_uris: ['https://broker.example.com/oauth/callback-v2'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access workspaces:discover',
+        authorization_details_types: [WORKSPACE_AUTHORIZATION_DETAIL_TYPE],
+      }),
+    })
+    const updated = (await update.json()) as Record<string, unknown>
+    expect(update.status, JSON.stringify(updated)).toBe(200)
+    expect(updated).toMatchObject({
+      client_id: registered.client_id,
+      client_name: 'Managed Broker v2',
+      redirect_uris: ['https://broker.example.com/oauth/callback-v2'],
+      scope: 'openid offline_access workspaces:discover',
+      authorization_details_types: [WORKSPACE_AUTHORIZATION_DETAIL_TYPE],
+    })
+    expect(updated).not.toHaveProperty('client_secret')
+
+    const forbiddenServerMetadata = await ctx.app.request(registered.registration_client_uri, {
+      method: 'PUT',
+      headers: { ...authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: registered.client_id, registration_access_token: 'replacement' }),
+    })
+    expect(forbiddenServerMetadata.status).toBe(400)
+    await expect(forbiddenServerMetadata.json()).resolves.toMatchObject({ error: 'invalid_client_metadata' })
+
+    const wrongSecret = await ctx.app.request(registered.registration_client_uri, {
+      method: 'PUT',
+      headers: { ...authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: registered.client_id,
+        client_secret: 'not-the-issued-secret',
+        redirect_uris: ['https://broker.example.com/oauth/callback-v2'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+      }),
+    })
+    expect(wrongSecret.status).toBe(400)
+
+    const deleted = await ctx.app.request(registered.registration_client_uri, {
+      method: 'DELETE',
+      headers: authorization,
+    })
+    expect(deleted.status).toBe(204)
+    expect(deleted.headers.get('Cache-Control')).toBe('no-store')
+
+    const readDeleted = await ctx.app.request(registered.registration_client_uri, { headers: authorization })
+    expect(readDeleted.status).toBe(401)
+    expect(await ctx.db.select().from(authSchema.oauthClientRegistration)).toEqual([])
+  })
+
+  it('manages application_type through RFC 7592 and rejects the legacy type field', async () => {
+    const ctx = await createTestApp()
+    const registration = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Native Broker',
+        application_type: 'native',
+        redirect_uris: ['http://127.0.0.1:4180/oauth/callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access',
+      }),
+    })
+    const registered = (await registration.json()) as {
+      client_id: string
+      client_secret: string
+      registration_access_token: string
+      registration_client_uri: string
+    }
+    expect(registration.status, JSON.stringify(registered)).toBe(201)
+    const authorization = { Authorization: `Bearer ${registered.registration_access_token}` }
+    const [stored] = await ctx.db
+      .select()
+      .from(authSchema.oauthClient)
+      .where(eq(authSchema.oauthClient.clientId, registered.client_id))
+    expect(stored?.applicationType).toBe('native')
+
+    const read = await ctx.app.request(registered.registration_client_uri, { headers: authorization })
+    const current = (await read.json()) as Record<string, unknown>
+    expect(current).toMatchObject({ application_type: 'native' })
+    expect(current).not.toHaveProperty('type')
+
+    const base = {
+      client_id: registered.client_id,
+      client_secret: registered.client_secret,
+      redirect_uris: ['https://broker.example.com/oauth/callback'],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'client_secret_basic',
+    }
+    const update = await ctx.app.request(registered.registration_client_uri, {
+      method: 'PUT',
+      headers: { ...authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...base, application_type: 'web' }),
+    })
+    expect(update.status, await update.clone().text()).toBe(200)
+    await expect(update.json()).resolves.toMatchObject({ application_type: 'web' })
+
+    const legacy = await ctx.app.request(registered.registration_client_uri, {
+      method: 'PUT',
+      headers: { ...authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...base, type: 'native' }),
+    })
+    expect(legacy.status).toBe(400)
+    await expect(legacy.json()).resolves.toMatchObject({
+      error: 'invalid_client_metadata',
+      error_description: 'type is no longer supported; use application_type (web or native)',
+    })
+  })
+
+  it('rejects unsupported authorization detail types during dynamic client registration', async () => {
+    const ctx = await createTestApp()
+    const response = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Unsupported RAR Client',
+        redirect_uris: ['https://broker.example.com/oauth/callback'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        authorization_details_types: ['https://broker.example.com/authorization-details/unknown'],
+      }),
+    })
+
+    expect(response.status).toBe(400)
+    await expect(response.json()).resolves.toMatchObject({
+      error: 'invalid_client_metadata',
+      error_description: 'authorization_details_types contains an unsupported type',
+    })
+  })
+
+  it('returns the standard invalid-token challenge for a foreign access token instead of an internal error', async () => {
+    const ctx = await createTestApp()
+    const apiUrl = 'http://localhost:3000/api/objects'
+    const { privateKey: foreignPrivateKey } = await generateKeyPair('ES256')
+    const { privateKey: dpopPrivateKey, publicKey: dpopPublicKey } = await generateKeyPair('ES256')
+    const dpopPublicJwk = await exportJWK(dpopPublicKey)
+    const accessToken = await new SignJWT({
+      sub: 'foreign-user',
+      client_id: 'foreign-client',
+      zpan_org_id: 'foreign-workspace',
+      act: { sub: 'foreign-agent', iss: 'https://identity.example.com/api/auth' },
+      scope: 'objects:create',
+      cnf: { jkt: 'foreign-thumbprint' },
+    })
+      .setProtectedHeader({ typ: 'JWT', alg: 'ES256', kid: 'foreign-key' })
+      .setIssuer('http://localhost:3000/api/auth')
+      .setAudience('http://localhost:3000/api')
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .setJti(crypto.randomUUID())
+      .sign(foreignPrivateKey)
+    const proof = await new SignJWT({
+      htm: 'POST',
+      htu: apiUrl,
+      ath: await deriveDpopAth(accessToken),
+    })
+      .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: dpopPublicJwk })
+      .setIssuedAt()
+      .setJti(crypto.randomUUID())
+      .sign(dpopPrivateKey)
+    const getJwks = ctx.auth.api.getJwks
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = input instanceof Request ? input.url : String(input)
+        if (url === 'http://localhost:3000/api/auth/jwks') return Response.json(await getJwks())
+        throw new Error(`unexpected fetch: ${url}`)
+      }),
+    )
+
+    const response = await ctx.app.request(apiUrl, {
+      method: 'POST',
+      headers: { Authorization: `DPoP ${accessToken}`, DPoP: proof, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'foreign.txt', size: 1, type: 'text/plain', dirtype: 0, parent: '' }),
+    })
+
+    expect(response.status).toBe(401)
+    expect(response.headers.get('request-id')).toMatch(/^[0-9a-f-]{36}$/)
+    expect(response.headers.get('www-authenticate')).toContain('Bearer')
+    expect(response.headers.get('www-authenticate')).toContain('/.well-known/oauth-protected-resource/api')
+  })
+
+  it('issues and idempotently revokes a DPoP API token through JWT bearer and token exchange grants [spec: oauth-server/idempotent-token-revocation]', async () => {
+    const ctx = await createTestApp()
+    ctx.app.get('/api/test-agent-audit', async (c) => {
+      const principal = c.get('principal')
+      if (principal?.kind !== 'oauth') return c.json({ error: 'agent principal required' }, 401)
+      await c.get('deps').audit.record({
+        ...auditActor(principal),
+        orgId: principal.orgId,
+        action: 'agent_identity_probe',
+        targetType: 'route',
+        targetName: 'Agent identity probe',
+      })
+      return c.json({ ok: true })
+    })
+    const { privateKey: actorPrivateKey, publicKey: actorPublicKey } = await generateKeyPair('ES256')
+    const actorPublicJwk = { ...(await exportJWK(actorPublicKey)), kid: 'actor-key', use: 'sig', alg: 'ES256' }
+    const getJwks = ctx.auth.api.getJwks
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = input instanceof Request ? input.url : String(input)
+        if (url === 'https://broker.example.com/api/auth/jwks') {
+          return Response.json({ keys: [actorPublicJwk] })
+        }
+        if (url === 'http://localhost:3000/api/auth/jwks') {
+          return Response.json(await getJwks())
+        }
+        throw new Error(`Unexpected fetch: ${url}`)
+      }),
+    )
+
+    const registration = await ctx.app.request('http://localhost:3000/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'External Resource Broker',
+        redirect_uris: ['https://broker.example.com/api/account-connections/oauth/callback'],
+        grant_types: [
+          'authorization_code',
+          'refresh_token',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+        ],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid offline_access',
+        jwks_uri: 'https://broker.example.com/api/auth/jwks',
+      }),
+    })
+    const registered = (await registration.json()) as { client_id: string; client_secret: string }
+    expect(registration.status).toBe(201)
+
+    const signUpResponse = await signUp(ctx, 'external-resource@example.com')
+    const signUpBody = (await signUpResponse.clone().json()) as { user: { id: string } }
+    const workspaceId = await personalOrgForUser(ctx, signUpBody.user.id)
     const cookie = signUpResponse.headers
       .getSetCookie()
       .map((value) => value.split(';', 1)[0])
       .join('; ')
+    const verifier = 'external-resource-verifier-with-sufficient-entropy-1234567890'
+    const challenge = createHash('sha256').update(verifier).digest('base64url')
+    const redirectUri = 'https://broker.example.com/api/account-connections/oauth/callback'
+    const scope = 'openid offline_access workspaces:discover objects:read quota:read'
+    const authorizeParams = new URLSearchParams({
+      client_id: registered.client_id,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      resource: 'http://localhost:3000/api',
+      scope,
+      state: 'external-resource',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      authorization_details: JSON.stringify([{ type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE }]),
+    })
+    const authorize = await ctx.app.request(
+      `http://localhost:3000/api/auth/oauth2/authorize?${authorizeParams.toString()}`,
+      { headers: { Cookie: cookie, Origin: 'http://localhost:3000' } },
+    )
+    const consentLocation = authorize.headers.get('location')
+    expect(authorize.status).toBe(302)
+    expect(consentLocation).toMatch(/^\/oauth\/consent\?/)
+    const consent = await ctx.app.request('http://localhost:3000/api/auth/oauth2/consent', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'http://localhost:3000', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accept: true,
+        authorization_details: [{ type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId }],
+        oauth_query: consentLocation?.slice(consentLocation.indexOf('?') + 1),
+      }),
+    })
+    const consentBody = (await consent.json()) as { url: string }
+    expect(consent.status).toBe(200)
+    const code = new URL(consentBody.url).searchParams.get('code')
+    expect(code).toBeTruthy()
+
+    const tokenEndpoint = 'http://localhost:3000/api/auth/oauth2/token'
+    const basic = `Basic ${Buffer.from(`${registered.client_id}:${registered.client_secret}`).toString('base64')}`
+    const subjectResponse = await ctx.app.request(tokenEndpoint, {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: code!,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+        resource: 'http://localhost:3000/api',
+      }).toString(),
+    })
+    const subject = (await subjectResponse.json()) as {
+      access_token: string
+      refresh_token: string
+      authorization_details: Array<{ type: string; identifier: string }>
+    }
+    expect(subjectResponse.status).toBe(200)
+    expect(subject.authorization_details).toEqual([
+      { type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId },
+    ])
+    const catalogResponse = await ctx.app.request(
+      'http://localhost:3000/api/auth/oauth2/authorization-details/catalog',
+      {
+        headers: { Authorization: `Bearer ${subject.access_token}` },
+      },
+    )
+    expect(catalogResponse.status).toBe(200)
+    await expect(catalogResponse.json()).resolves.toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          id: workspaceId,
+          authorizationDetail: { type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId },
+          display: expect.objectContaining({
+            label: expect.any(String),
+            metadata: { type: 'personal', role: 'owner' },
+          }),
+        }),
+      ]),
+    })
+
+    // [spec: oauth-server/stable-context-id]
+    await ctx.db
+      .update(authSchema.organization)
+      .set({ name: 'Renamed workspace' })
+      .where(eq(authSchema.organization.id, workspaceId))
+    const renamedCatalogResponse = await ctx.app.request(
+      'http://localhost:3000/api/auth/oauth2/authorization-details/catalog',
+      { headers: { Authorization: `Bearer ${subject.access_token}` } },
+    )
+    expect(renamedCatalogResponse.status).toBe(200)
+    await expect(renamedCatalogResponse.json()).resolves.toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          id: workspaceId,
+          authorizationDetail: { type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId },
+          display: expect.objectContaining({ label: 'Renamed workspace' }),
+        }),
+      ]),
+    })
+
+    const reusedVerifier = 'reused-consent-verifier-with-sufficient-entropy-1234567890'
+    const reusedParams = new URLSearchParams(authorizeParams)
+    reusedParams.set('state', 'reused-consent')
+    reusedParams.set('code_challenge', createHash('sha256').update(reusedVerifier).digest('base64url'))
+    const reusedAuthorize = await ctx.app.request(
+      `http://localhost:3000/api/auth/oauth2/authorize?${reusedParams.toString()}`,
+      { headers: { Cookie: cookie, Origin: 'http://localhost:3000' } },
+    )
+    const reusedLocation = reusedAuthorize.headers.get('location')
+    expect(reusedAuthorize.status).toBe(302)
+    expect(reusedLocation).toMatch(/^https:\/\/broker\.example\.com\/api\/account-connections\/oauth\/callback\?/)
+    const reusedSubjectResponse = await ctx.app.request(tokenEndpoint, {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: new URL(reusedLocation!).searchParams.get('code')!,
+        redirect_uri: redirectUri,
+        code_verifier: reusedVerifier,
+        resource: 'http://localhost:3000/api',
+      }).toString(),
+    })
+    const reusedSubject = (await reusedSubjectResponse.json()) as {
+      authorization_details: Array<{ type: string; identifier: string }>
+    }
+    expect(reusedSubjectResponse.status).toBe(200)
+    expect(reusedSubject.authorization_details).toEqual(subject.authorization_details)
+
+    const refreshedResponse = await ctx.app.request(tokenEndpoint, {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: subject.refresh_token,
+        resource: 'http://localhost:3000/api',
+      }).toString(),
+    })
+    const refreshed = (await refreshedResponse.json()) as {
+      authorization_details: Array<{ type: string; identifier: string }>
+    }
+    expect(refreshedResponse.status).toBe(200)
+    expect(refreshed.authorization_details).toEqual(subject.authorization_details)
+
+    const now = Math.floor(Date.now() / 1000)
+    const assertion = await new SignJWT({})
+      .setProtectedHeader({ typ: 'JWT', alg: 'ES256', kid: 'actor-key' })
+      .setIssuer('https://broker.example.com/api/auth')
+      .setSubject('agent-123')
+      .setAudience(tokenEndpoint)
+      .setIssuedAt(now)
+      .setExpirationTime(now + 300)
+      .setJti(crypto.randomUUID())
+      .sign(actorPrivateKey)
+    const actorResponse = await ctx.app.request(tokenEndpoint, {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion,
+      }).toString(),
+    })
+    const actor = (await actorResponse.json()) as { access_token: string }
+    expect(actorResponse.status, JSON.stringify(actor)).toBe(200)
+
+    const { privateKey: dpopPrivateKey, publicKey: dpopPublicKey } = await generateKeyPair('ES256')
+    const dpopPublicJwk = await exportJWK(dpopPublicKey)
+    const exchangeProof = await new SignJWT({
+      htm: 'POST',
+      htu: tokenEndpoint,
+    })
+      .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: dpopPublicJwk })
+      .setIssuedAt()
+      .setJti(crypto.randomUUID())
+      .sign(dpopPrivateKey)
+    const exchangeResponse = await ctx.app.request(tokenEndpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: basic,
+        DPoP: exchangeProof,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        subject_token: subject.access_token,
+        subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+        actor_token: actor.access_token,
+        actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+        requested_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+        resource: 'http://localhost:3000/api',
+        scope: 'objects:read quota:read',
+        authorization_details: JSON.stringify([{ type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId }]),
+      }).toString(),
+    })
+    const exchanged = (await exchangeResponse.json()) as {
+      access_token: string
+      token_type: string
+      scope: string
+      authorization_details: Array<{ type: string; identifier: string }>
+    }
+    expect(exchangeResponse.status).toBe(200)
+    expect(exchanged).toMatchObject({ token_type: 'DPoP', scope: 'objects:read quota:read' })
+    expect(exchanged.authorization_details).toEqual(subject.authorization_details)
+
+    const apiUrl = 'http://localhost:3000/api/test-agent-audit'
+    const apiProof = await new SignJWT({
+      htm: 'GET',
+      htu: apiUrl,
+      ath: await deriveDpopAth(exchanged.access_token),
+    })
+      .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: dpopPublicJwk })
+      .setIssuedAt()
+      .setJti(crypto.randomUUID())
+      .sign(dpopPrivateKey)
+    const apiResponse = await ctx.app.request(apiUrl, {
+      headers: { Authorization: `DPoP ${exchanged.access_token}`, DPoP: apiProof },
+    })
+    expect(apiResponse.status).toBe(200)
+    const [auditEvent] = await ctx.db
+      .select()
+      .from(schema.auditEvents)
+      .where(eq(schema.auditEvents.action, 'agent_identity_probe'))
+    expect(auditEvent).toMatchObject({
+      actorType: 'oauth',
+      actorRef: 'agent-123',
+      actorIssuer: 'https://broker.example.com/api/auth',
+    })
+
+    const revokeResponse = await ctx.app.request('http://localhost:3000/api/auth/oauth2/revoke', {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        token: exchanged.access_token,
+        token_type_hint: 'access_token',
+      }).toString(),
+    })
+    expect(revokeResponse.status).toBe(200)
+
+    const inactiveTokenResponse = await ctx.app.request('http://localhost:3000/api/auth/oauth2/revoke', {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        token: tamperSignature(exchanged.access_token),
+        token_type_hint: 'access_token',
+      }).toString(),
+    })
+    expect(inactiveTokenResponse.status).toBe(200)
+
+    const missingTokenResponse = await ctx.app.request('http://localhost:3000/api/auth/oauth2/revoke', {
+      method: 'POST',
+      headers: { Authorization: basic, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token_type_hint: 'access_token' }).toString(),
+    })
+    expect(missingTokenResponse.status).toBe(400)
+
+    const revokedProof = await new SignJWT({
+      htm: 'GET',
+      htu: apiUrl,
+      ath: await deriveDpopAth(exchanged.access_token),
+    })
+      .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: dpopPublicJwk })
+      .setIssuedAt()
+      .setJti(crypto.randomUUID())
+      .sign(dpopPrivateKey)
+    const revokedResponse = await ctx.app.request(apiUrl, {
+      headers: { Authorization: `DPoP ${exchanged.access_token}`, DPoP: revokedProof },
+    })
+    expect(revokedResponse.status).toBe(401)
+    expect(revokedResponse.headers.get('www-authenticate')).toContain('DPoP')
+  })
+
+  it('issues an authorization code after full consent for a dynamically registered PKCE client', async () => {
+    const ctx = await createTestApp()
+    const previewOrigin = 'https://preview-zpan.example.com'
+    const auth = await createAuth(ctx.platform, 'test-secret', 'https://zpan-staging.example.com', [previewOrigin])
+    const app = createApp(ctx.platform, auth)
+    const signUpResponse = await signUp({ ...ctx, app }, 'oauth-consent@example.com')
+    const signUpBody = (await signUpResponse.clone().json()) as { user: { id: string } }
+    const workspaceId = await personalOrgForUser(ctx, signUpBody.user.id)
+    const cookie = signUpResponse.headers
+      .getSetCookie()
+      .map((value) => value.split(';', 1)[0])
+      .join('; ')
+    const registration = await app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Consent Test Client',
+        redirect_uris: ['https://broker.example.com/callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        scope: 'openid offline_access objects:read quota:read',
+      }),
+    })
+    const registered = (await registration.json()) as { client_id: string }
+    expect(registration.status).toBe(201)
     const params = new URLSearchParams({
-      client_id: 'zpan-agent',
-      redirect_uri: 'http://127.0.0.1:8484/callback',
+      client_id: registered.client_id,
+      redirect_uri: 'https://broker.example.com/callback',
       response_type: 'code',
       scope: 'openid offline_access objects:read quota:read',
       state: 'oauth-consent-test',
       code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
       code_challenge_method: 'S256',
+      authorization_details: JSON.stringify([{ type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE }]),
     })
     const authorize = await app.request(`${previewOrigin}/api/auth/oauth2/authorize?${params}`, {
       headers: { Cookie: cookie, Origin: previewOrigin },
     })
     const consentLocation = authorize.headers.get('location')
     expect(authorize.status).toBe(302)
-    expect(consentLocation).toMatch(/^\/settings\/agent-access\?/)
+    expect(consentLocation).toMatch(/^\/oauth\/consent\?/)
 
     const consent = await app.request(`${previewOrigin}/api/auth/oauth2/consent`, {
       method: 'POST',
@@ -730,6 +1772,7 @@ describe('Agent OAuth consent guards', () => {
       },
       body: JSON.stringify({
         accept: true,
+        authorization_details: [{ type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE, identifier: workspaceId }],
         oauth_query: consentLocation?.slice(consentLocation.indexOf('?') + 1),
       }),
     })
@@ -737,23 +1780,119 @@ describe('Agent OAuth consent guards', () => {
 
     expect(consent.status, consentBody).toBe(200)
     expect(JSON.parse(consentBody)).toMatchObject({
-      url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:8484\/callback\?code=/),
+      url: expect.stringMatching(/^https:\/\/broker\.example\.com\/callback\?code=/),
     })
   })
 
-  it('blocks partial Agent OAuth consent changes through the Better Auth endpoint', async () => {
+  it('accepts a pushed authorization request and consumes its request URI once', async () => {
+    const ctx = await createTestApp()
+    const metadata = await ctx.app.request('/.well-known/oauth-authorization-server/api/auth')
+    await expect(metadata.json()).resolves.toMatchObject({
+      pushed_authorization_request_endpoint: 'http://localhost:3000/api/auth/oauth2/par',
+      request_uri_parameter_supported: true,
+      authorization_details_types_supported: [WORKSPACE_AUTHORIZATION_DETAIL_TYPE],
+    })
+    const signUpResponse = await signUp(ctx, 'oauth-par@example.com')
+    const cookie = signUpResponse.headers
+      .getSetCookie()
+      .map((value) => value.split(';', 1)[0])
+      .join('; ')
+    const registration = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'PAR Test Client',
+        redirect_uris: ['https://broker.example.com/par-callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        scope: 'openid offline_access objects:read',
+      }),
+    })
+    const registered = (await registration.json()) as { client_id: string }
+    const pushedParams = new URLSearchParams({
+      client_id: registered.client_id,
+      redirect_uri: 'https://broker.example.com/par-callback',
+      response_type: 'code',
+      scope: 'openid offline_access objects:read',
+      state: 'par-test',
+      code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      code_challenge_method: 'S256',
+      authorization_details: JSON.stringify([{ type: WORKSPACE_AUTHORIZATION_DETAIL_TYPE }]),
+    })
+    const invalidRedirectParams = new URLSearchParams(pushedParams)
+    invalidRedirectParams.set('redirect_uri', 'https://attacker.example.com/callback')
+    const invalidRedirect = await ctx.app.request('/api/auth/oauth2/par', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: invalidRedirectParams.toString(),
+    })
+    expect(invalidRedirect.status).toBe(400)
+    await expect(invalidRedirect.json()).resolves.toMatchObject({ error: 'invalid_request' })
+
+    const otherRegistration = await ctx.app.request('/api/auth/oauth2/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Other PAR Client',
+        redirect_uris: ['https://other.example.com/callback'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'client_secret_basic',
+        scope: 'openid objects:read',
+      }),
+    })
+    const other = (await otherRegistration.json()) as { client_id: string; client_secret: string }
+    const mismatchedCredentials = await ctx.app.request('/api/auth/oauth2/par', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${other.client_id}:${other.client_secret}`).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: pushedParams.toString(),
+    })
+    expect(mismatchedCredentials.status).toBe(400)
+    await expect(mismatchedCredentials.json()).resolves.toMatchObject({ error: 'invalid_client' })
+
+    const pushed = await ctx.app.request('/api/auth/oauth2/par', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: pushedParams.toString(),
+    })
+    const pushedBody = (await pushed.json()) as { request_uri: string; expires_in: number }
+    expect(pushed.status, JSON.stringify(pushedBody)).toBe(201)
+    expect(pushedBody).toMatchObject({
+      request_uri: expect.stringMatching(/^urn:ietf:params:oauth:request_uri:/),
+      expires_in: 90,
+    })
+
+    const authorizeUrl = new URL('/api/auth/oauth2/authorize', 'http://localhost')
+    authorizeUrl.searchParams.set('client_id', registered.client_id)
+    authorizeUrl.searchParams.set('request_uri', pushedBody.request_uri)
+    const authorize = await ctx.app.request(authorizeUrl, { headers: { Cookie: cookie } })
+    expect(authorize.status).toBe(302)
+    expect(authorize.headers.get('location')).toMatch(/^\/oauth\/consent\?/)
+
+    const replay = await ctx.app.request(authorizeUrl, { headers: { Cookie: cookie } })
+    expect(replay.status).toBe(302)
+    expect(new URL(replay.headers.get('location')!, 'http://localhost').searchParams.get('error')).toBe(
+      'invalid_request_uri',
+    )
+  })
+
+  it('blocks partial OAuth consent changes through the Better Auth endpoint', async () => {
     const ctx = await createTestApp()
 
     const res = await ctx.app.request('/api/auth/oauth2/consent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_id: 'zpan-agent', scope: 'objects:read' }),
+      body: JSON.stringify({ client_id: 'dynamic-client', scope: 'objects:read' }),
     })
 
     expect(res.status).toBe(400)
     await expect(res.json()).resolves.toMatchObject({
       error: 'invalid_request',
-      error_description: 'Partial Agent OAuth consent is not supported',
+      error_description: 'Partial OAuth consent is not supported',
     })
   })
 })
@@ -882,8 +2021,8 @@ describe('sendInvitationEmail — buildInvitationEmailHtml via invite-member wit
     { key: 'email_http_api_key', value: 'my-api-key' },
   ]
 
-  async function setupOwnerAndOrg(ctx: TestCtx, email: string) {
-    const signUpRes = await signUp(ctx, email)
+  async function setupOwnerAndOrg(ctx: TestCtx, email: string, extra?: Record<string, unknown>) {
+    const signUpRes = await signUp(ctx, email, extra)
     const cookie = signUpRes.headers.getSetCookie().join('; ')
     const body = (await signUpRes.json()) as { user: { id: string } }
     const orgId = await personalOrgForUser(ctx, body.user.id)
@@ -935,6 +2074,37 @@ describe('sendInvitationEmail — buildInvitationEmailHtml via invite-member wit
     expect(capturedHtml).toContain('member')
 
     vi.unstubAllGlobals()
+  })
+
+  it('escapes organization names in invitation email HTML and keeps them out of the subject', async () => {
+    const orgPayload = '<img src=x onerror="alert(1)">Evil & Co'
+    const inviterPayload = '<a href="https://evil.example">Fake Admin</a>'
+    let capturedMessage = { subject: '', html: '' }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        capturedMessage = JSON.parse(init?.body as string) as typeof capturedMessage
+        return { ok: true }
+      }),
+    )
+
+    const ctx = await createTestApp()
+    await ctx.db.insert(schema.systemOptions).values(emailProviderOptions)
+    const { cookie, orgId } = await setupOwnerAndOrg(ctx, 'html-inviter@example.com', { name: inviterPayload })
+    await ctx.db.update(authSchema.organization).set({ name: orgPayload }).where(eq(authSchema.organization.id, orgId))
+
+    const response = await ctx.app.request('/api/auth/organization/invite-member', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'http://localhost:3000' },
+      body: JSON.stringify({ email: 'html-invitee@example.com', role: 'member', organizationId: orgId }),
+    })
+
+    expect(response.status).toBe(200)
+    expect(capturedMessage.subject).toBe("You've been invited to join a ZPan organization")
+    expect(capturedMessage.html).not.toContain('<img')
+    expect(capturedMessage.html).not.toContain('<a href="https://evil.example">')
+    expect(capturedMessage.html).toContain('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;Evil &amp; Co')
+    expect(capturedMessage.html).toContain('&lt;a href=&quot;https://evil.example&quot;&gt;Fake Admin&lt;/a&gt;')
   })
 })
 
@@ -1110,3 +2280,11 @@ describe('origin check — loopback and LAN origins are trusted without config',
     expect(res.status).toBe(403)
   })
 })
+
+// Changes a character well inside the JWS signature. The last base64url character of a
+// 64-byte signature carries 4 ignored bits, so tampering it can leave the token valid.
+function tamperSignature(token: string): string {
+  const index = token.length - 10
+  const replacement = token[index] === 'A' ? 'B' : 'A'
+  return `${token.slice(0, index)}${replacement}${token.slice(index + 1)}`
+}

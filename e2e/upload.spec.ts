@@ -22,15 +22,6 @@ test.describe('Uploader responsive behavior', () => {
   }) => {
     await signUpAndGoToFiles(page)
 
-    await page.route('**/*', async (route) => {
-      if (route.request().method() === 'PUT') {
-        // The unified slice uploader reads the ETag from each S3 PUT response.
-        await route.fulfill({ status: 200, headers: { ETag: '"e2e-etag"' }, body: '' })
-        return
-      }
-      await route.continue()
-    })
-
     const files = makeFiles(12)
     await page.locator('input[type="file"]').first().setInputFiles(files)
 
@@ -56,7 +47,7 @@ test.describe('Uploader responsive behavior', () => {
     expect(layout.overflowY).toBe('auto')
     expect(layout.scrollsVertically).toBe(true)
 
-    const firstFileName = page.getByText(files[0].name)
+    const firstFileName = taskList.getByText(files[0].name)
     await expect(firstFileName).toBeVisible()
     const fileNameLayout = await firstFileName.evaluate((el) => {
       const styles = window.getComputedStyle(el)

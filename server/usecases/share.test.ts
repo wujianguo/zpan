@@ -7,6 +7,7 @@ import {
   AppError,
   type AuditRepo,
   CreateShareError,
+  type EmailMessage,
   type Matter,
   type MatterListResult,
   type MatterRepo,
@@ -176,7 +177,7 @@ function makeDeps(
   // at the module boundary; instead its collaborator ports are spies and the
   // createShare tests assert the observable fan-out (notification + email).
   const createNotification = vi.fn(async () => ({}) as never)
-  const sendEmail = vi.fn(async () => {})
+  const sendEmail = vi.fn(async (_platform: Platform, _message: EmailMessage) => {})
   const isEmailConfigured = vi.fn(async () => true)
 
   const deps = {
@@ -851,7 +852,7 @@ describe('listShares', () => {
       box: 'sent',
       pageSize: 10,
       status: 'active',
-      fixedOrgId: 'o-1',
+      boundOrgId: 'o-1',
       after,
     })
     expect(listForApi).toHaveBeenCalledWith('u1', { pageSize: 10, status: 'active', orgId: 'o-1', after })
@@ -944,8 +945,30 @@ describe('createShare', () => {
     )
     expect(sendEmail).toHaveBeenCalledWith(
       platform,
-      expect.objectContaining({ to: 'b@example.com', subject: 'Alice shared "doc.pdf" with you' }),
+      expect.objectContaining({ to: 'b@example.com', subject: 'A ZPan item was shared with you' }),
     )
+  })
+
+  it('escapes user-controlled names in share notification email HTML', async () => {
+    const { deps, sendEmail } = makeDeps({
+      share: {
+        getCreatorIdentity: async () => ({ name: '<img src=x onerror="alert(1)">', username: 'alice' }),
+        getMatterName: async () => '<a href="https://evil.example">Open</a>',
+      },
+    })
+    await createShare(deps, platform, {
+      orgId: 'o-1',
+      userId: 'creator-1',
+      input: { ...baseInput, recipients: [{ recipientEmail: 'b@example.com' }] },
+    })
+    await flushDispatch()
+
+    const message = sendEmail.mock.calls[0][1]
+    expect(message.subject).toBe('A ZPan item was shared with you')
+    expect(message.html).not.toContain('<img')
+    expect(message.html).not.toContain('<a href="https://evil.example">')
+    expect(message.html).toContain('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;')
+    expect(message.html).toContain('&lt;a href=&quot;https://evil.example&quot;&gt;Open&lt;/a&gt;')
   })
 
   it('falls back to Unknown creator / empty matter name', async () => {
@@ -960,7 +983,7 @@ describe('createShare', () => {
     await flushDispatch()
     expect(sendEmail).toHaveBeenCalledWith(
       platform,
-      expect.objectContaining({ to: 'b@example.com', subject: 'Unknown shared "" with you' }),
+      expect.objectContaining({ to: 'b@example.com', subject: 'A ZPan item was shared with you' }),
     )
   })
 
@@ -996,11 +1019,11 @@ describe('createShare', () => {
 // ─── setSharePrivacy ─────────────────────────────────────────────────────────
 
 describe('setSharePrivacy', () => {
-  it('returns forbidden when a fixed org does not match the share org', async () => {
+  it('returns forbidden when the bound workspace does not match the share org', async () => {
     const setPrivacy = vi.fn()
     const { deps } = makeDeps({ share: { setPrivacy } })
     expectError(
-      await setSharePrivacy(deps, { token: 'sk_token1', userId: 'creator-1', fixedOrgId: 'other-org', private: true }),
+      await setSharePrivacy(deps, { token: 'sk_token1', userId: 'creator-1', boundOrgId: 'other-org', private: true }),
       403,
       undefined,
       'Forbidden',
@@ -1029,11 +1052,11 @@ describe('revokeShare', () => {
     expectError(await revokeShare(deps, { token: 't', userId: 'someone-else' }), 403, undefined, 'Forbidden')
   })
 
-  it('returns forbidden when a fixed org does not match the share org', async () => {
+  it('returns forbidden when the bound workspace does not match the share org', async () => {
     const revokeByToken = vi.fn()
     const { deps } = makeDeps({ share: { revokeByToken } })
     expectError(
-      await revokeShare(deps, { token: 'sk_token1', userId: 'creator-1', fixedOrgId: 'other-org' }),
+      await revokeShare(deps, { token: 'sk_token1', userId: 'creator-1', boundOrgId: 'other-org' }),
       403,
       undefined,
       'Forbidden',
@@ -1087,6 +1110,7 @@ describe('saveShare', () => {
     targetOrgId: 'o-2',
     targetParent: '',
     accessCookie: undefined,
+    createdBy: { type: 'oauth' as const, ref: 'agent-1', issuer: 'https://realm.example.com' },
   }
 
   it('returns matter_trashed when the share target was trashed', async () => {
@@ -1133,10 +1157,10 @@ describe('saveShare', () => {
     expectError(await saveShare(deps, baseParams), 403, undefined, 'Forbidden')
   })
 
-  it('returns forbidden before org write checks when a fixed target org does not match', async () => {
+  it('returns forbidden before org write checks when the bound target workspace does not match', async () => {
     const canWriteToOrg = vi.fn()
     const { deps } = makeDeps({ org: { canWriteToOrg } })
-    expectError(await saveShare(deps, { ...baseParams, fixedTargetOrgId: 'other-org' }), 403, undefined, 'Forbidden')
+    expectError(await saveShare(deps, { ...baseParams, boundTargetOrgId: 'other-org' }), 403, undefined, 'Forbidden')
     expect(canWriteToOrg).not.toHaveBeenCalled()
   })
 
@@ -1149,10 +1173,22 @@ describe('saveShare', () => {
     expect(saveToDrive).not.toHaveBeenCalled()
   })
 
+  it('refuses a target folder that does not exist in the target space [spec: objects/parent-must-exist]', async () => {
+    const { deps } = makeDeps({ matter: { findActiveConflict: async () => null } })
+    expectError(
+      await saveShare(deps, { ...baseParams, targetParent: 'ghost' }),
+      409,
+      'PARENT_FOLDER_NOT_FOUND',
+      'The destination folder does not exist',
+    )
+    expect(saveToDrive).not.toHaveBeenCalled()
+  })
+
   it('copies via saveShareToDrive and returns the result on success', async () => {
     const saved = [{ ...fileMatter, id: 'copy-1' }] as Matter[]
     saveToDrive.mockResolvedValue({ saved, skipped: [{ name: 'x', reason: 'quota' }] })
-    const { deps } = makeDeps()
+    const destFolder = { ...fileMatter, id: 'dest', name: 'dest', parent: '', dirtype: 1 } as Matter
+    const { deps } = makeDeps({ matter: { findActiveConflict: async () => destFolder } })
     const out = await saveShare(deps, { ...baseParams, targetParent: 'dest' })
     expect(out).toEqual({ ok: true, result: { saved, skipped: [{ name: 'x', reason: 'quota' }] } })
     expect(saveToDrive).toHaveBeenCalledWith(deps, {
@@ -1160,6 +1196,7 @@ describe('saveShare', () => {
       currentUserId: 'u1',
       targetOrgId: 'o-2',
       targetParent: 'dest',
+      createdBy: { type: 'oauth', ref: 'agent-1', issuer: 'https://realm.example.com' },
     })
   })
 })

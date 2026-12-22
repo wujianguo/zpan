@@ -1,11 +1,18 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
-import { checkoutInputSchema, discountQuoteInputSchema, redeemGiftCardInputSchema } from '@shared/schemas'
-import { requireAuth, requireTeamRole } from '../../middleware/auth'
-import type { Env } from '../../middleware/platform'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
+import {
+  capacityPurchaseDeliveredResultSchema,
+  capacityPurchasePendingResultSchema,
+  checkoutInputSchema,
+  discountQuoteInputSchema,
+  redeemGiftCardInputSchema,
+  x402PaymentRequiredSchema,
+} from '@shared/schemas'
 import { requireFeature } from '../../middleware/require-feature'
-import { badGateway, badRequest, forbidden } from '../../usecases/ports'
+import { badRequest } from '../../usecases/ports'
 import {
   cancelOrder,
+  cloudFailure,
   continueOrderPayment,
   createBillingPortalSession,
   createCheckout,
@@ -16,9 +23,12 @@ import {
   listCreditProducts,
   listPackages,
   listTargets,
+  purchaseCapacity,
   redeemGiftCard,
+  storeNotBound,
 } from '../../usecases/store/store'
 import { authRoute, errorResponse, jsonBody, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 import { cloudStoreOrdersQuerySchema, getCloudBaseUrl } from './helpers'
 import { getCloudOrders, getInstanceOrigin } from './shared'
 
@@ -27,16 +37,39 @@ import { getCloudOrders, getInstanceOrigin } from './shared'
 // opaque objects rather than mirrored field-for-field here.
 const cloudValue = z.unknown().openapi('CloudStoreValue')
 const cloudBody = (description: string) => jsonContent(cloudValue, description)
+const capacityPurchaseInputSchema = z.object({
+  requestHash: z.string().min(1).max(256),
+  idempotencyKey: z.string().min(1).max(200),
+})
+const paymentResponse = <T extends z.ZodType>(schema: T, description: string) => ({
+  ...jsonContent(schema, description),
+  headers: {
+    'PAYMENT-RESPONSE': {
+      description: 'Standard x402 settlement response for confirmation by the selected payer.',
+      schema: { type: 'string' as const },
+    },
+  },
+})
+const paymentRequiredResponse = {
+  ...jsonContent(x402PaymentRequiredSchema, 'x402 payment required'),
+  headers: {
+    'PAYMENT-REQUIRED': {
+      description: 'Standard x402 payment requirement to pass unchanged to a selected payer.',
+      required: true,
+      schema: { type: 'string' as const },
+    },
+  },
+}
 
 const packagesRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.STORE_READ] },
   {
     operationId: 'listStorePackages',
     summary: 'List store packages',
     tags: ['Store'],
     method: 'get',
     path: '/packages',
-    middleware: [requireAuth, requireFeature('quota_store')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     responses: {
       200: cloudBody('Packages'),
       403: errorResponse('License not bound'),
@@ -46,14 +79,14 @@ const packagesRoute = authRoute(
 )
 
 const creditProductsRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.STORE_READ] },
   {
     operationId: 'listCreditProducts',
     summary: 'List credit products',
     tags: ['Store'],
     method: 'get',
     path: '/credits/products',
-    middleware: [requireAuth, requireFeature('quota_store')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     responses: {
       200: cloudBody('Credit products'),
       403: errorResponse('License not bound'),
@@ -63,14 +96,14 @@ const creditProductsRoute = authRoute(
 )
 
 const targetsRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.STORE_READ] },
   {
     operationId: 'listStoreTargets',
     summary: 'List store targets',
     tags: ['Store'],
     method: 'get',
     path: '/targets',
-    middleware: [requireAuth, requireFeature('quota_store')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     responses: {
       200: cloudBody('Targets'),
       403: errorResponse('License not bound'),
@@ -80,14 +113,14 @@ const targetsRoute = authRoute(
 )
 
 const creditsRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_READ], minTeamRole: 'owner' },
   {
     operationId: 'getCreditBalance',
     summary: 'Get credit balance',
     tags: ['Store'],
     method: 'get',
     path: '/credits',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     responses: {
       200: cloudBody('Credit balance'),
       400: errorResponse('No active organization'),
@@ -98,14 +131,14 @@ const creditsRoute = authRoute(
 )
 
 const ledgerRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_READ], minTeamRole: 'owner' },
   {
     operationId: 'getCreditLedger',
     summary: 'Get credit ledger',
     tags: ['Store'],
     method: 'get',
     path: '/credits/ledger-entries',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     responses: {
       200: cloudBody('Credit ledger'),
       400: errorResponse('No active organization'),
@@ -116,14 +149,14 @@ const ledgerRoute = authRoute(
 )
 
 const redeemRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_CREATE], minTeamRole: 'owner' },
   {
     operationId: 'redeemGiftCard',
     summary: 'Redeem a gift card',
     tags: ['Store'],
     method: 'post',
     path: '/credits/redemptions',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     request: jsonBody(redeemGiftCardInputSchema),
     responses: {
       200: cloudBody('Redemption result'),
@@ -135,14 +168,14 @@ const redeemRoute = authRoute(
 )
 
 const checkoutRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_CREATE], minTeamRole: 'owner' },
   {
     operationId: 'createCheckout',
     summary: 'Create a checkout',
     tags: ['Store'],
     method: 'post',
     path: '/checkouts',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     request: jsonBody(checkoutInputSchema),
     responses: {
       200: cloudBody('Checkout session'),
@@ -154,15 +187,50 @@ const checkoutRoute = authRoute(
   },
 )
 
+const capacityPurchaseRoute = authRoute(
+  { scopes: [AuthorizationScope.QUOTA_PURCHASE], minTeamRole: 'owner' },
+  {
+    operationId: 'purchaseStorageCapacity',
+    summary: 'Purchase workspace storage capacity with x402',
+    description:
+      'Select an offer returned by createObject. A new purchase is accepted only when its plan increases the workspace capacity. Call without PAYMENT-SIGNATURE to receive a standard x402 PAYMENT-REQUIRED challenge. Pay it and retry this same request with PAYMENT-SIGNATURE. An authorized caller may recover an interrupted purchase by using the same requestHash with a fresh idempotencyKey. A delivered response means the workspace capacity entitlement is active; retry the original createObject request.',
+    tags: ['Store'],
+    method: 'post',
+    path: '/capacity-purchases/{resourceId}',
+    middleware: [requireFeature('quota_store')] as const,
+    request: {
+      params: z.object({ resourceId: z.string().min(1) }),
+      headers: z.object({
+        'payment-signature': z
+          .string()
+          .min(1)
+          .max(64 * 1024)
+          .optional(),
+      }),
+      ...jsonBody(capacityPurchaseInputSchema),
+    },
+    responses: {
+      200: paymentResponse(capacityPurchaseDeliveredResultSchema, 'Capacity delivered'),
+      202: paymentResponse(capacityPurchasePendingResultSchema, 'Payment accepted; capacity fulfillment is pending'),
+      400: errorResponse('Invalid capacity offer'),
+      402: paymentRequiredResponse,
+      403: errorResponse('License not bound'),
+      409: errorResponse('Purchase request conflict or capacity offer is not an upgrade'),
+      429: errorResponse('Too many pending capacity purchases'),
+      502: errorResponse('Cloud error'),
+    },
+  },
+)
+
 const discountRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.STORE_CREATE] },
   {
     operationId: 'getDiscountQuote',
     summary: 'Get a discount quote',
     tags: ['Store'],
     method: 'post',
     path: '/discount-quotes',
-    middleware: [requireAuth, requireFeature('quota_store')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     request: jsonBody(discountQuoteInputSchema),
     responses: {
       200: cloudBody('Discount quote'),
@@ -173,14 +241,14 @@ const discountRoute = authRoute(
 )
 
 const billingPortalRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_CREATE], minTeamRole: 'owner' },
   {
     operationId: 'createBillingPortalSession',
     summary: 'Create a billing portal session',
     tags: ['Store'],
     method: 'post',
     path: '/billing-portal-sessions',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     responses: {
       200: cloudBody('Billing portal session'),
       400: errorResponse('No active organization'),
@@ -191,14 +259,14 @@ const billingPortalRoute = authRoute(
 )
 
 const ordersRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_READ], minTeamRole: 'owner' },
   {
     operationId: 'listOrders',
     summary: 'List orders',
     tags: ['Store'],
     method: 'get',
     path: '/orders',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     request: { query: cloudStoreOrdersQuerySchema },
     responses: {
       200: cloudBody('Orders'),
@@ -210,14 +278,14 @@ const ordersRoute = authRoute(
 )
 
 const continuePaymentRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_CREATE], minTeamRole: 'owner' },
   {
     operationId: 'continueOrderPayment',
     summary: 'Continue an order payment',
     tags: ['Store'],
     method: 'post',
     path: '/orders/{orderId}/payments',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     request: { params: z.object({ orderId: z.string() }) },
     responses: {
       200: cloudBody('Payment continuation'),
@@ -230,14 +298,14 @@ const continuePaymentRoute = authRoute(
 )
 
 const cancelOrderRoute = authRoute(
-  { access: 'session', minTeamRole: 'owner' },
+  { scopes: [AuthorizationScope.STORE_UPDATE], minTeamRole: 'owner' },
   {
     operationId: 'cancelOrder',
     summary: 'Cancel an order',
     tags: ['Store'],
     method: 'put',
     path: '/orders/{orderId}/status',
-    middleware: [requireAuth, requireFeature('quota_store'), requireTeamRole('owner')] as const,
+    middleware: [requireFeature('quota_store')] as const,
     request: { params: z.object({ orderId: z.string() }), ...jsonBody(z.object({ status: z.literal('canceled') })) },
     responses: {
       200: cloudBody('Canceled order'),
@@ -249,7 +317,7 @@ const cancelOrderRoute = authRoute(
   },
 )
 
-const app = new OpenAPIHono<Env>()
+const app = createRouter()
 
 export const cloudStore = app
   .openapi(packagesRoute, async (c) => {
@@ -303,6 +371,28 @@ export const cloudStore = app
     if (!result.ok) throw result.error
     return c.json(result.value, 200)
   })
+  .openapi(capacityPurchaseRoute, async (c) => {
+    const orgId = c.get('orgId')
+    if (!orgId) throw badRequest('No active organization')
+    const body = c.req.valid('json')
+    const result = await purchaseCapacity(c.get('deps'), getCloudBaseUrl(c), {
+      userId: c.get('userId')!,
+      orgId,
+      origin: await getInstanceOrigin(c),
+      resourceId: c.req.valid('param').resourceId,
+      requestHash: body.requestHash,
+      idempotencyKey: body.idempotencyKey,
+      paymentSignature: c.req.valid('header')['payment-signature'] ?? null,
+    })
+    if (!result.ok) throw result.error
+    if (result.kind === 'payment_required') {
+      c.header('PAYMENT-REQUIRED', result.paymentRequiredHeader)
+      return c.json(result.paymentRequired, 402)
+    }
+    if (result.paymentResponseHeader) c.header('PAYMENT-RESPONSE', result.paymentResponseHeader)
+    if (result.purchase.status === 'delivered') return c.json(result.purchase, 200)
+    return c.json(result.purchase, 202)
+  })
   .openapi(discountRoute, async (c) => {
     const result = await getDiscountQuote(c.get('deps'), getCloudBaseUrl(c), c.req.valid('json'))
     if (!result.ok) throw result.error
@@ -320,17 +410,17 @@ export const cloudStore = app
   })
   .openapi(ordersRoute, async (c) => {
     const ready = await getStoreReadiness(c.get('deps'))
-    if (!ready.ready) throw forbidden(ready.error)
+    if (!ready.ready) throw storeNotBound(ready.error)
     const targetOrgId = c.get('orgId')
     if (!targetOrgId) throw badRequest('No active organization')
     const query = c.req.valid('query')
     const result = await getCloudOrders(c, { limit: query.limit, offset: query.offset, customerId: targetOrgId })
-    if ('error' in result) throw badGateway(result.error)
+    if ('error' in result) throw cloudFailure(result.error)
     return c.json(result, 200)
   })
   .openapi(continuePaymentRoute, async (c) => {
     const ready = await getStoreReadiness(c.get('deps'))
-    if (!ready.ready) throw forbidden(ready.error)
+    if (!ready.ready) throw storeNotBound(ready.error)
     const targetOrgId = c.get('orgId')
     if (!targetOrgId) throw badRequest('No active organization')
     const result = await continueOrderPayment(c.get('deps'), getCloudBaseUrl(c), {
@@ -343,7 +433,7 @@ export const cloudStore = app
   })
   .openapi(cancelOrderRoute, async (c) => {
     const ready = await getStoreReadiness(c.get('deps'))
-    if (!ready.ready) throw forbidden(ready.error)
+    if (!ready.ready) throw storeNotBound(ready.error)
     const targetOrgId = c.get('orgId')
     if (!targetOrgId) throw badRequest('No active organization')
     const result = await cancelOrder(c.get('deps'), getCloudBaseUrl(c), {

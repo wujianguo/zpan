@@ -1,7 +1,12 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
-import { announcementInputSchema, announcementStatusSchema, pageQuerySchema, pageSchema } from '@shared/schemas'
-import { requireAdmin, requireAuth } from '../../middleware/auth'
-import type { Env } from '../../middleware/platform'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
+import {
+  announcementInputSchema,
+  announcementStatusSchema,
+  opaqueIdSchema,
+  pageQuerySchema,
+  pageSchema,
+} from '@shared/schemas'
 import { requireFeature } from '../../middleware/require-feature'
 import { type AnnouncementRecord, forbidden, notFound } from '../../usecases/ports'
 import {
@@ -13,10 +18,11 @@ import {
   updateAnnouncement,
 } from '../../usecases/site/announcement'
 import { authRoute, errorResponse, jsonBody, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 
 const announcementSchema = z
   .object({
-    id: z.string(),
+    id: opaqueIdSchema,
     title: z.string(),
     body: z.string(),
     status: z.string(),
@@ -51,14 +57,14 @@ const listAnnouncementsQuerySchema = pageQuerySchema.extend({
 })
 
 const listRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.ANNOUNCEMENTS_READ] },
   {
     operationId: 'listAnnouncements',
     summary: 'List announcements',
     tags: ['Announcements'],
     method: 'get',
     path: '/',
-    middleware: [requireAuth, requireFeature('site_announcements')] as const,
+    middleware: [requireFeature('site_announcements')] as const,
     request: { query: listAnnouncementsQuerySchema },
     responses: {
       200: jsonContent(announcementListSchema, 'Announcements'),
@@ -68,29 +74,29 @@ const listRoute = authRoute(
 )
 
 const createAnnouncementRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.ANNOUNCEMENTS_CREATE], siteRole: 'admin' },
   {
     operationId: 'createAnnouncement',
     summary: 'Create announcement',
     tags: ['Announcements'],
     method: 'post',
     path: '/',
-    middleware: [requireAdmin, requireFeature('site_announcements')] as const,
+    middleware: [requireFeature('site_announcements')] as const,
     request: jsonBody(announcementInputSchema),
     responses: { 201: jsonContent(announcementSchema, 'Created announcement') },
   },
 )
 
 const getAnnouncementRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.ANNOUNCEMENTS_READ], siteRole: 'admin' },
   {
     operationId: 'getAnnouncement',
     summary: 'Get announcement',
     tags: ['Announcements'],
     method: 'get',
     path: '/{id}',
-    middleware: [requireAdmin, requireFeature('site_announcements')] as const,
-    request: { params: z.object({ id: z.string() }) },
+    middleware: [requireFeature('site_announcements')] as const,
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       200: jsonContent(announcementSchema, 'Announcement'),
       404: errorResponse('Announcement not found'),
@@ -99,15 +105,15 @@ const getAnnouncementRoute = authRoute(
 )
 
 const updateAnnouncementRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.ANNOUNCEMENTS_UPDATE], siteRole: 'admin' },
   {
     operationId: 'updateAnnouncement',
     summary: 'Update announcement',
     tags: ['Announcements'],
     method: 'put',
     path: '/{id}',
-    middleware: [requireAdmin, requireFeature('site_announcements')] as const,
-    request: { params: z.object({ id: z.string() }), ...jsonBody(announcementInputSchema) },
+    middleware: [requireFeature('site_announcements')] as const,
+    request: { params: z.object({ id: opaqueIdSchema }), ...jsonBody(announcementInputSchema) },
     responses: {
       200: jsonContent(announcementSchema, 'Updated announcement'),
       404: errorResponse('Announcement not found'),
@@ -116,15 +122,15 @@ const updateAnnouncementRoute = authRoute(
 )
 
 const deleteAnnouncementRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.ANNOUNCEMENTS_DELETE], siteRole: 'admin' },
   {
     operationId: 'deleteAnnouncement',
     summary: 'Delete announcement',
     tags: ['Announcements'],
     method: 'delete',
     path: '/{id}',
-    middleware: [requireAdmin, requireFeature('site_announcements')] as const,
-    request: { params: z.object({ id: z.string() }) },
+    middleware: [requireFeature('site_announcements')] as const,
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       204: { description: 'Deleted announcement' },
       404: errorResponse('Announcement not found'),
@@ -132,7 +138,7 @@ const deleteAnnouncementRoute = authRoute(
   },
 )
 
-const app = new OpenAPIHono<Env>()
+const app = createRouter()
 
 // One announcements resource. GET / is the caller's live feed by default;
 // `?scope=all` (or a `?status=` filter) returns the admin management list. Writes

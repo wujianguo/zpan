@@ -1,8 +1,12 @@
 import {
+  BRANDING_STYLE_OPTIONS,
   type BrandingConfig,
   type BrandingField,
+  type BrandingStyle,
   type BrandingThemeConfig,
   type BrandingThemeMode,
+  DEFAULT_BRANDING_STYLE,
+  isBrandingStyleLevel,
   isBrandingThemePresetId,
 } from '@shared/types'
 import type { CacheService, SystemOptionsRepo } from '../ports'
@@ -32,9 +36,14 @@ export const BRANDING_KEYS = {
   theme_canvas_color: 'branding_theme_canvas_color',
   theme_sidebar_accent_color: 'branding_theme_sidebar_accent_color',
   theme_ring_color: 'branding_theme_ring_color',
+  theme_radius: 'branding_theme_radius',
+  theme_button: 'branding_theme_button',
+  theme_depth: 'branding_theme_depth',
+  theme_signin_background: 'branding_theme_signin_background',
+  theme_wordmark: 'branding_theme_wordmark',
 } as const
 
-const THEME_KEYS = [
+const COLOR_KEYS = [
   'theme_mode',
   'theme_preset',
   'theme_primary_color',
@@ -44,10 +53,16 @@ const THEME_KEYS = [
   'theme_ring_color',
 ] as const
 
+const STYLE_KEYS = ['theme_radius', 'theme_button', 'theme_depth', 'theme_signin_background', 'theme_wordmark'] as const
+
+const THEME_KEYS = [...COLOR_KEYS, ...STYLE_KEYS] as const
+
 export type ThemeField = (typeof THEME_KEYS)[number]
 export type ThemeUpdate = Partial<Record<ThemeField, string>>
 
 export type BrandingUploadResult = { ok: true; url: string } | { ok: false; status: 400 | 413; error: string }
+
+type BrandingImageField = 'logo' | 'favicon'
 
 // The parsed, already-validated PUT payload. Multipart parsing, theme/color
 // validation, and the wordmark-length check are http concerns; this usecase
@@ -62,17 +77,17 @@ export type BrandingUpdateInput = {
 }
 
 // On an image-upload failure the handler maps `status`/`error` straight to its
-// response (400 invalid type, 413 too large). On success the freshly-read config
+// response (400 invalid type, 413 too large) and names `field`, the rejected image. On success the freshly-read config
 // is returned for serialization.
 export type BrandingUpdateOutcome =
   | { ok: true; config: BrandingConfig; changedFields: string[] }
-  | { ok: false; status: 400 | 413; error: string }
+  | { ok: false; status: 400 | 413; error: string; field: BrandingImageField }
 
 export async function readBranding(deps: Pick<BrandingDeps, 'systemOptions'>): Promise<BrandingConfig> {
   const keys = Object.values(BRANDING_KEYS)
   const rows = await deps.systemOptions.listByPrefix('branding_')
   const map = new Map(rows.filter((r) => (keys as readonly string[]).includes(r.key)).map((r) => [r.key, r.value]))
-  const configured = THEME_KEYS.some((field) => map.has(BRANDING_KEYS[field]))
+  const configured = COLOR_KEYS.some((field) => map.has(BRANDING_KEYS[field]))
   const mode = readThemeMode(map.get(BRANDING_KEYS.theme_mode))
   const preset = readThemePreset(map.get(BRANDING_KEYS.theme_preset))
 
@@ -86,6 +101,7 @@ export async function readBranding(deps: Pick<BrandingDeps, 'systemOptions'>): P
       preset,
       custom: readCustomTheme(map),
       configured,
+      style: readStyle(map),
     } satisfies BrandingThemeConfig,
   }
 }
@@ -103,13 +119,13 @@ export async function applyBrandingUpdate(
 
   if (logoFile) {
     const result = await uploadBrandingImage(deps, 'logo', logoFile)
-    if (!result.ok) return { ok: false, status: result.status, error: result.error }
+    if (!result.ok) return { ...result, field: 'logo' }
     changedFields.push('logo')
   }
 
   if (faviconFile) {
     const result = await uploadBrandingImage(deps, 'favicon', faviconFile)
-    if (!result.ok) return { ok: false, status: result.status, error: result.error }
+    if (!result.ok) return { ...result, field: 'favicon' }
     changedFields.push('favicon')
   }
 
@@ -151,7 +167,7 @@ export async function resetBranding(deps: BrandingDeps, params: { field: Brandin
 // inline through the public, cached GET /api/configz response.
 export async function uploadBrandingImage(
   deps: Pick<BrandingDeps, 'systemOptions'>,
-  field: 'logo' | 'favicon',
+  field: BrandingImageField,
   file: File,
 ): Promise<BrandingUploadResult> {
   const allowedMimes = field === 'logo' ? LOGO_MIMES : FAVICON_MIMES
@@ -198,6 +214,16 @@ function readThemeMode(value: string | undefined): BrandingThemeMode {
 
 function readThemePreset(value: string | undefined) {
   return value && isBrandingThemePresetId(value) ? value : 'default'
+}
+
+// A stored level that is no longer known falls back to the default look.
+function readStyle(map: Map<string, string>): BrandingStyle {
+  const style = { ...DEFAULT_BRANDING_STYLE }
+  for (const option of BRANDING_STYLE_OPTIONS) {
+    const value = map.get(BRANDING_KEYS[`theme_${option}`])
+    if (value && isBrandingStyleLevel(option, value)) Object.assign(style, { [option]: value })
+  }
+  return style
 }
 
 function readCustomTheme(map: Map<string, string>) {

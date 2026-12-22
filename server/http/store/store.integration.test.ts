@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm'
 import { generateKeys, sign } from 'paseto-ts/v4'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ZPAN_CLOUD_URL_DEFAULT } from '../../../shared/constants'
-import { PUBLIC_KEYS } from '../../domain/license-keys.js'
+import { trustTestLicenseKey, untrustTestLicenseKey } from '../../test/license-keys'
 import { adminHeaders, authedHeaders, createTestApp, seedBusinessLicense } from '../../test/setup.js'
 import { cloudGiftCardsResponseSchema, cloudPackageResponseSchema } from './helpers.js'
 
@@ -45,6 +45,12 @@ function cloudProduct(overrides: Record<string, unknown> = {}) {
     updatedAt: '2026-05-06T00:00:00.000Z',
     ...overrides,
   }
+}
+
+function capacityUpgradeProduct() {
+  return cloudProduct({
+    metadata: { deliverable: { type: 'zpan.plan', storageBytes: 20 * 1024 ** 3, includedCredits: 100 } },
+  })
 }
 
 function cloudOrder(overrides: Record<string, unknown> = {}) {
@@ -96,6 +102,131 @@ function cloudOrder(overrides: Record<string, unknown> = {}) {
   }
 }
 
+function capacityPublication() {
+  return {
+    storeId: 'store-test-binding',
+    mode: 'directory',
+    listingStatus: 'listed',
+    displayName: 'ZPan',
+    summary: null,
+    publicMetadata: {},
+    skillUrl: null,
+    termsUrl: null,
+    healthUrl: 'https://files.example/api/health',
+    healthStatus: 'healthy',
+    resources: [
+      {
+        id: 'publication-resource-1',
+        storeId: 'store-test-binding',
+        resourceId: 'cloud-pkg-1:price-usd',
+        offerId: 'pro-monthly',
+        title: 'Pro',
+        description: null,
+        productId: 'cloud-pkg-1',
+        priceId: 'price-usd',
+        postResourceUrl: 'https://files.example/api/store/capacity-purchases/cloud-pkg-1%3Aprice-usd',
+        status: 'active',
+        tags: [],
+        capabilities: ['storage.capacity.purchase'],
+        publicDeliverable: { type: 'zpan.plan', storageBytes: 4096 },
+        productSnapshot: null,
+        bazaarRequestMethod: 'POST',
+        bazaarBodyType: 'json',
+        bazaarInput: null,
+        bazaarInputSchema: null,
+        bazaarOutput: null,
+        bazaarValidationStatus: 'unknown',
+        bazaarValidationDiagnostic: null,
+        bazaarValidatedAt: null,
+        createdAt: '2026-07-30T00:00:00.000Z',
+        updatedAt: '2026-07-30T00:00:00.000Z',
+      },
+    ],
+    createdAt: '2026-07-30T00:00:00.000Z',
+    updatedAt: '2026-07-30T00:00:00.000Z',
+  }
+}
+
+function capacityAttempt() {
+  const paymentRequired = {
+    x402Version: 2,
+    resource: { url: 'https://files.example/api/store/capacity-purchases/cloud-pkg-1%3Aprice-usd' },
+    accepts: [
+      {
+        scheme: 'exact',
+        network: 'eip155:8453',
+        asset: '0xusdc',
+        amount: '500',
+        payTo: '0xmerchant',
+        maxTimeoutSeconds: 300,
+        extra: {},
+      },
+    ],
+  }
+  return {
+    id: 'attempt-1',
+    storeId: 'store-test-binding',
+    orderId: 'order-cloud-1',
+    paymentId: null,
+    customerId: 'org-placeholder',
+    idempotencyKey: 'idem-1',
+    resourceId: 'cloud-pkg-1:price-usd',
+    offerId: 'pro-monthly',
+    resourceUrl: paymentRequired.resource.url,
+    resourceDescription: null,
+    requestHash: 'hash-1',
+    productId: 'cloud-pkg-1',
+    priceId: 'price-usd',
+    scheme: 'exact',
+    network: 'eip155:8453',
+    asset: '0xusdc',
+    amount: 500,
+    currency: 'usd',
+    payTo: '0xmerchant',
+    recurringPlan: true,
+    billingPeriodStart: '2026-08-01T00:00:00.000Z',
+    billingPeriodEnd: '2026-09-01T00:00:00.000Z',
+    paymentRequired,
+    paymentRequiredHeader: 'required-header',
+    paymentSignatureHeader: null,
+    payer: null,
+    paymentIdentifier: null,
+    authorizationHash: null,
+    planFamily: 'storage',
+    planKey: 'pro',
+    tierRank: 1,
+    billingInterval: 'month',
+    settlementTransaction: null,
+    settlementResponseHeader: null,
+    status: 'quoted',
+    lastErrorCode: null,
+    quotedAt: '2026-07-30T00:00:00.000Z',
+    expiresAt: '2099-07-30T00:05:00.000Z',
+    verifiedAt: null,
+    settlingAt: null,
+    settledAt: null,
+    canceledAt: null,
+    createdAt: '2026-07-30T00:00:00.000Z',
+    updatedAt: '2026-07-30T00:00:00.000Z',
+  }
+}
+
+function capacityReceiver() {
+  return {
+    id: 'receiver-1',
+    storeId: 'store-test-binding',
+    scheme: 'exact',
+    network: 'eip155:8453',
+    asset: '0xusdc',
+    networkFamily: 'evm',
+    payTo: '0xmerchant',
+    status: 'active',
+    verifiedAt: '2026-07-01T00:00:00.000Z',
+    createdAt: '2026-07-01T00:00:00.000Z',
+    updatedAt: '2026-07-01T00:00:00.000Z',
+  }
+}
+
 function paymentPayload() {
   const call = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes('/payments')) as
     | [URL, RequestInit]
@@ -119,7 +250,7 @@ function requestHeader(init: RequestInit, name: string) {
 }
 
 beforeEach(() => {
-  if (!PUBLIC_KEYS.includes(EVENT_PUBLIC)) PUBLIC_KEYS.unshift(EVENT_PUBLIC)
+  trustTestLicenseKey(EVENT_PUBLIC)
   let lastTargetOrgId = 'org-placeholder'
   vi.stubGlobal(
     'fetch',
@@ -347,8 +478,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
-  const eventKeyIndex = PUBLIC_KEYS.indexOf(EVENT_PUBLIC)
-  if (eventKeyIndex >= 0) PUBLIC_KEYS.splice(eventKeyIndex, 1)
+  untrustTestLicenseKey(EVENT_PUBLIC)
 })
 
 describe('Quota Store API', () => {
@@ -610,6 +740,194 @@ describe('Quota Store API', () => {
     })
 
     expect(res.status).toBe(403)
+  })
+
+  it('rejects team capacity purchases from non-owner members', async () => {
+    const { app, db } = await createTestApp()
+    await seedBusinessLicense(db)
+    const { headers } = await memberInTeamOrg(app, db, 'editor')
+
+    const res = await app.request('/api/store/capacity-purchases/plan-monthly', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestHash: 'hash-1', idempotencyKey: 'idem-1' }),
+    })
+
+    expect(res.status).toBe(403)
+  })
+
+  it('returns the standard x402 challenge and lets a fresh caller recover it', async () => {
+    const { app, db } = await createTestApp()
+    await seedBusinessLicense(db)
+    const headers = await authedHeaders(app, 'capacity-owner@example.com')
+    const response = (body: unknown, status = 200) =>
+      ({ ok: status >= 200 && status < 300, status, json: async () => body }) as Response
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(response(capacityPublication()))
+      .mockResolvedValueOnce(response(capacityUpgradeProduct()))
+      .mockResolvedValueOnce(
+        response({
+          id: 'receiver-1',
+          storeId: 'store-test-binding',
+          scheme: 'exact',
+          network: 'eip155:8453',
+          asset: '0xusdc',
+          networkFamily: 'evm',
+          payTo: '0xmerchant',
+          status: 'active',
+          verifiedAt: '2026-07-01T00:00:00.000Z',
+          createdAt: '2026-07-01T00:00:00.000Z',
+          updatedAt: '2026-07-01T00:00:00.000Z',
+        }),
+      )
+      .mockResolvedValueOnce(response(cloudOrder({ status: 'pending', paymentStatus: 'pending' }), 201))
+      .mockResolvedValueOnce(response({ ...capacityAttempt(), reused: false }, 201))
+      .mockResolvedValueOnce(response(capacityPublication()))
+      .mockResolvedValueOnce(response(cloudProduct()))
+      .mockResolvedValueOnce(response(capacityReceiver()))
+      .mockResolvedValueOnce(response(capacityAttempt()))
+
+    const res = await app.request('/api/store/capacity-purchases/cloud-pkg-1%3Aprice-usd', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestHash: 'hash-1', idempotencyKey: 'idem-1' }),
+    })
+
+    expect(res.status).toBe(402)
+    expect(res.headers.get('PAYMENT-REQUIRED')).toBe('required-header')
+    await expect(res.json()).resolves.toEqual(capacityAttempt().paymentRequired)
+    expect(orderPayload().idempotencyKey).toMatch(/^zpan-x402-capacity:/)
+
+    const recovered = await app.request('/api/store/capacity-purchases/cloud-pkg-1%3Aprice-usd', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestHash: 'hash-1', idempotencyKey: 'fresh-caller-key' }),
+    })
+
+    expect(recovered.status).toBe(402)
+    expect(recovered.headers.get('PAYMENT-REQUIRED')).toBe('required-header')
+    await expect(recovered.json()).resolves.toEqual(capacityAttempt().paymentRequired)
+  })
+
+  it('rate-limits unpaid capacity purchases before creating another Cloud order', async () => {
+    const { app, db, deps } = await createTestApp()
+    await seedBusinessLicense(db)
+    const headers = await authedHeaders(app, 'capacity-limited@example.com')
+    const orgId = await getFirstOrgId(db)
+    for (let i = 0; i < 5; i += 1) {
+      const intent = await deps.x402CapacityPurchases.create({
+        orgId,
+        resourceId: `existing-resource-${i}`,
+        requestHash: `existing-hash-${i}`,
+        idempotencyKey: `existing-idempotency-${i}`,
+      })
+      expect(intent).not.toBeNull()
+    }
+    const response = (body: unknown) => ({ ok: true, status: 200, json: async () => body }) as Response
+    vi.mocked(fetch)
+      .mockClear()
+      .mockResolvedValueOnce(response(capacityPublication()))
+      .mockResolvedValueOnce(response(capacityUpgradeProduct()))
+      .mockResolvedValueOnce(
+        response({
+          id: 'receiver-1',
+          storeId: 'store-test-binding',
+          scheme: 'exact',
+          network: 'eip155:8453',
+          asset: '0xusdc',
+          networkFamily: 'evm',
+          payTo: '0xmerchant',
+          status: 'active',
+          verifiedAt: '2026-07-01T00:00:00.000Z',
+          createdAt: '2026-07-01T00:00:00.000Z',
+          updatedAt: '2026-07-01T00:00:00.000Z',
+        }),
+      )
+
+    const res = await app.request('/api/store/capacity-purchases/cloud-pkg-1%3Aprice-usd', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestHash: 'limited-hash', idempotencyKey: 'limited-idempotency' }),
+    })
+
+    expect(res.status).toBe(429)
+    expect(res.headers.get('Retry-After')).toBe('3600')
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/orders'))).toBe(false)
+  })
+
+  it('returns pending and delivered x402 attempts with their transport contracts', async () => {
+    const { app, db, deps } = await createTestApp()
+    await seedBusinessLicense(db)
+    const headers = await authedHeaders(app, 'capacity-status@example.com')
+    const orgId = await getFirstOrgId(db)
+    const intent = await deps.x402CapacityPurchases.create({
+      orgId,
+      resourceId: 'cloud-pkg-1:price-usd',
+      requestHash: 'status-hash',
+      idempotencyKey: 'status-idempotency',
+    })
+    expect(intent).not.toBeNull()
+    await deps.x402CapacityPurchases.updateCloudState(intent!.id, {
+      cloudOrderId: 'order-cloud-1',
+      cloudAttemptId: 'attempt-1',
+      status: 'quoted',
+    })
+    const response = (body: unknown) => ({ ok: true, status: 200, json: async () => body }) as Response
+    const verified = { ...capacityAttempt(), status: 'verified', verifiedAt: '2026-07-30T00:01:00.000Z' }
+    const paidPending = {
+      ...capacityAttempt(),
+      status: 'paid_pending_fulfillment',
+      settlementResponseHeader: 'receipt-header',
+      settledAt: '2026-07-30T00:02:00.000Z',
+    }
+    const delivered = {
+      ...capacityAttempt(),
+      status: 'delivered',
+      settlementResponseHeader: 'receipt-header',
+      settledAt: '2026-07-30T00:02:00.000Z',
+    }
+    vi.mocked(fetch)
+      .mockClear()
+      .mockResolvedValueOnce(response(capacityPublication()))
+      .mockResolvedValueOnce(response(cloudProduct()))
+      .mockResolvedValueOnce(response(capacityReceiver()))
+      .mockResolvedValueOnce(response(verified))
+      .mockResolvedValueOnce(response(paidPending))
+      .mockResolvedValueOnce(response(paidPending))
+      .mockResolvedValueOnce(response(capacityPublication()))
+      .mockResolvedValueOnce(response(cloudProduct()))
+      .mockResolvedValueOnce(response(capacityReceiver()))
+      .mockResolvedValueOnce(response(delivered))
+
+    const request = () =>
+      app.request('/api/store/capacity-purchases/cloud-pkg-1%3Aprice-usd', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestHash: 'status-hash', idempotencyKey: 'status-idempotency' }),
+      })
+    const pendingResponse = await request()
+    expect(pendingResponse.status).toBe(202)
+    await expect(pendingResponse.json()).resolves.toEqual({
+      attemptId: 'attempt-1',
+      orderId: 'order-cloud-1',
+      resourceId: 'cloud-pkg-1:price-usd',
+      requestHash: 'hash-1',
+      status: 'pending',
+    })
+    const deliveredResponse = await request()
+    expect(deliveredResponse.status).toBe(200)
+    expect(deliveredResponse.headers.get('PAYMENT-RESPONSE')).toBe('receipt-header')
+    const deliveredBody = await deliveredResponse.json()
+    expect(deliveredBody).toEqual({
+      attemptId: 'attempt-1',
+      orderId: 'order-cloud-1',
+      resourceId: 'cloud-pkg-1:price-usd',
+      requestHash: 'hash-1',
+      status: 'delivered',
+    })
+    expect(deliveredBody).not.toHaveProperty('paymentRequiredHeader')
+    expect(deliveredBody).not.toHaveProperty('paymentSignatureHeader')
+    expect(deliveredBody).not.toHaveProperty('settlementResponseHeader')
   })
 
   it('allows team checkout for the team owner and targets the team org [spec: quota-store/team-checkout]', async () => {
@@ -923,7 +1241,13 @@ describe('Quota Store API', () => {
     })
 
     expect(checkout.status).toBe(502)
-    await expect(checkout.json()).resolves.toMatchObject({ error: { code: 502, message: 'invalid_cloud_response' } })
+    await expect(checkout.json()).resolves.toMatchObject({
+      error: {
+        code: 502,
+        message: 'ZPan Cloud returned an unexpected response',
+        details: [{ reason: 'INVALID_CLOUD_RESPONSE' }],
+      },
+    })
     const calls = vi.mocked(fetch).mock.calls as Array<[URL, RequestInit]>
     expect(calls.some(([url, init]) => init.method === 'POST' && String(url).endsWith('/orders'))).toBe(false)
   })
@@ -1134,7 +1458,13 @@ describe('Quota Store API', () => {
     })
 
     expect(res.status).toBe(502)
-    await expect(res.json()).resolves.toMatchObject({ error: { code: 502, message: 'invalid_cloud_response' } })
+    await expect(res.json()).resolves.toMatchObject({
+      error: {
+        code: 502,
+        message: 'ZPan Cloud returned an unexpected response',
+        details: [{ reason: 'INVALID_CLOUD_RESPONSE' }],
+      },
+    })
   })
 
   it('surfaces Cloud checkout error responses [spec: quota-store/checkout-error-surfacing]', async () => {
@@ -1155,7 +1485,13 @@ describe('Quota Store API', () => {
     })
 
     expect(res.status).toBe(502)
-    await expect(res.json()).resolves.toMatchObject({ error: { code: 502, message: 'cloud_down' } })
+    await expect(res.json()).resolves.toMatchObject({
+      error: {
+        code: 502,
+        message: 'ZPan Cloud could not complete the request. Try again later.',
+        details: [{ reason: 'CLOUD_DOWN' }],
+      },
+    })
   })
 
   it('uses status errors when Cloud checkout error bodies have no string error', async () => {
@@ -1176,7 +1512,13 @@ describe('Quota Store API', () => {
     })
 
     expect(res.status).toBe(502)
-    await expect(res.json()).resolves.toMatchObject({ error: { code: 502, message: 'cloud_request_failed_504' } })
+    await expect(res.json()).resolves.toMatchObject({
+      error: {
+        code: 502,
+        message: 'ZPan Cloud could not complete the request. Try again later.',
+        details: [{ reason: 'CLOUD_REQUEST_FAILED' }],
+      },
+    })
   })
 
   it('accepts current Cloud quota-change webhook tokens with audience equal to instance id', async () => {
@@ -2021,7 +2363,13 @@ describe('Quota Store API', () => {
 
     expect(first.status).toBe(200)
     expect(retry.status).toBe(400)
-    await expect(retry.json()).resolves.toMatchObject({ error: { code: 400, message: 'webhook_payload_conflict' } })
+    await expect(retry.json()).resolves.toMatchObject({
+      error: {
+        code: 400,
+        message: 'The quota change could not be applied',
+        details: [{ reason: 'WEBHOOK_PAYLOAD_CONFLICT' }],
+      },
+    })
   })
 
   it('allows failed delivery retries when the payload is unchanged', async () => {
@@ -2048,7 +2396,13 @@ describe('Quota Store API', () => {
     const retry = await postWebhook(app, payload)
 
     expect(failed.status).toBe(400)
-    await expect(failed.json()).resolves.toMatchObject({ error: { code: 400, message: 'target_quota_missing' } })
+    await expect(failed.json()).resolves.toMatchObject({
+      error: {
+        code: 400,
+        message: 'The quota change could not be applied',
+        details: [{ reason: 'TARGET_QUOTA_MISSING' }],
+      },
+    })
     expect(retry.status).toBe(200)
     await expect(retry.json()).resolves.toMatchObject({ success: true, duplicate: false })
     const deliveries = await db.all<{ status: string; error: string | null }>(
@@ -2384,9 +2738,10 @@ describe('Quota Store API — storefront proxy error branches', () => {
 
     for (const res of [packages, creditProducts, targets, discount]) {
       expect(res.status).toBe(403)
-      const body = (await res.json()) as { error: { message: string; status: string } }
-      expect(body.error.message).toBe('quota_store_binding_missing')
+      const body = (await res.json()) as { error: { message: string; status: string; details: { reason: string }[] } }
+      expect(body.error.message).toBe('This site is not connected to a ZPan Cloud store')
       expect(body.error.status).toBe('PERMISSION_DENIED')
+      expect(body.error.details[0].reason).toBe('QUOTA_STORE_BINDING_MISSING')
     }
   })
 
@@ -2404,16 +2759,22 @@ describe('Quota Store API — storefront proxy error branches', () => {
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ packageId: 'cloud-pkg-1' }),
     })
+    const capacity = await app.request('/api/store/capacity-purchases/plan-monthly', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestHash: 'hash-1', idempotencyKey: 'idem-1' }),
+    })
     const redeem = await app.request('/api/store/credits/redemptions', {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: 'ZS-TEST-1' }),
     })
 
-    for (const res of [credits, ledger, billing, checkout, redeem]) {
+    for (const res of [credits, ledger, billing, checkout, capacity, redeem]) {
       expect(res.status).toBe(403)
-      const body = (await res.json()) as { error: { message: string } }
-      expect(body.error.message).toBe('quota_store_binding_missing')
+      const body = (await res.json()) as { error: { message: string; details: { reason: string }[] } }
+      expect(body.error.message).toBe('This site is not connected to a ZPan Cloud store')
+      expect(body.error.details[0].reason).toBe('QUOTA_STORE_BINDING_MISSING')
     }
   })
 
@@ -2429,7 +2790,13 @@ describe('Quota Store API — storefront proxy error branches', () => {
     } as Response)
     const payment = await app.request('/api/store/orders/order-err/payments', { method: 'POST', headers })
     expect(payment.status).toBe(502)
-    await expect(payment.json()).resolves.toMatchObject({ error: { code: 502, message: 'cloud_boom' } })
+    await expect(payment.json()).resolves.toMatchObject({
+      error: {
+        code: 502,
+        message: 'ZPan Cloud could not complete the request. Try again later.',
+        details: [{ reason: 'CLOUD_BOOM' }],
+      },
+    })
 
     vi.mocked(fetch).mockResolvedValueOnce({
       ok: false,
@@ -2442,7 +2809,13 @@ describe('Quota Store API — storefront proxy error branches', () => {
       body: JSON.stringify({ status: 'canceled' }),
     })
     expect(cancel.status).toBe(502)
-    await expect(cancel.json()).resolves.toMatchObject({ error: { code: 502, message: 'cloud_boom' } })
+    await expect(cancel.json()).resolves.toMatchObject({
+      error: {
+        code: 502,
+        message: 'ZPan Cloud could not complete the request. Try again later.',
+        details: [{ reason: 'CLOUD_BOOM' }],
+      },
+    })
   })
 
   it('returns 403 (store not ready) for order endpoints when the store is not bound', async () => {
@@ -2461,8 +2834,9 @@ describe('Quota Store API — storefront proxy error branches', () => {
 
     for (const res of [orders, payment, cancel]) {
       expect(res.status).toBe(403)
-      const body = (await res.json()) as { error: { message: string } }
-      expect(body.error.message).toBe('quota_store_binding_missing')
+      const body = (await res.json()) as { error: { message: string; details: { reason: string }[] } }
+      expect(body.error.message).toBe('This site is not connected to a ZPan Cloud store')
+      expect(body.error.details[0].reason).toBe('QUOTA_STORE_BINDING_MISSING')
     }
   })
 })

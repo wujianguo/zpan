@@ -1,5 +1,6 @@
 import type { CommercePayment, CommerceProduct, ProductPrice } from 'zpan-cloud-sdk'
 import type { DirType, ObjectStatus, StorageStatus, StorageStatusReason } from '../constants'
+import type { ActorIdentity } from '../schemas/actors'
 import type {
   CloudOrder as ZPanCloudOrder,
   CloudOrderFulfillmentPayload as ZPanCloudOrderFulfillmentPayload,
@@ -20,6 +21,7 @@ export interface StorageObject {
   status: ObjectStatus
   // Soft-delete marker: null = live, epoch ms = in trash.
   trashedAt: number | null
+  createdBy?: ActorIdentity | null
   createdAt: string
   updatedAt: string
 }
@@ -35,7 +37,6 @@ export interface Storage {
   endpoint: string
   region: string
   accessKey: string
-  secretKey: string
   filePath: string
   capacity: number
   forcePathStyle: boolean
@@ -166,6 +167,18 @@ export interface Invitation {
 
 export type SiteInvitationStatus = 'pending' | 'accepted' | 'expired' | 'revoked'
 
+// A row of the admin user list (GET /api/users).
+export interface AdminUserListItem {
+  id: string
+  name: string
+  email: string
+  username: string | null
+  image: string | null
+  role: string | null
+  banned: boolean
+  createdAt: string
+}
+
 export interface SiteInvitation {
   id: string
   email: string
@@ -200,6 +213,18 @@ export interface AuthProvider {
 export interface AuthProviderList {
   items: AuthProvider[]
   callbackBaseUri: string
+  registeredApplications?: RegisteredOAuthApplication[]
+}
+
+export interface RegisteredOAuthApplication {
+  clientId: string
+  name: string
+  uri: string | null
+  redirectUris: string[]
+  grantTypes: string[]
+  scopes: string[]
+  disabled: boolean
+  createdAt: string
 }
 
 export interface CursorPage<T> {
@@ -239,7 +264,7 @@ export type {
 } from './admin-stats'
 
 export type DownloaderStatus = 'online' | 'offline' | 'disabled'
-export type DownloaderEngine = 'http' | 'aria2' | 'qbittorrent'
+export type DownloaderEngine = 'http' | 'aria2' | 'qbittorrent' | 'stream'
 
 // `Downloader` is inferred from `downloaderSchema` (the wire contract) in
 // shared/schemas/downloads.ts — one source of truth for the OpenAPI document,
@@ -423,6 +448,37 @@ export interface ObjectUploadPartDescriptor {
   url: string
   expiresAt: string
   headers: Record<string, string>
+  offset: number
+  length: number
+}
+
+export interface ObjectUploadWorkflow {
+  version: '1'
+  upload: {
+    method: 'PUT'
+    urlField: 'parts[].url'
+    headersField: 'parts[].headers'
+    fileOffsetField: 'parts[].offset'
+    contentLengthField: 'parts[].length'
+    etagHeader: 'ETag'
+  }
+  complete: {
+    operationId: 'completeObjectUpload'
+    method: 'POST'
+    path: string
+    partsBodyField: 'parts'
+  }
+  rePresign: {
+    operationId: 'presignObjectUploadParts'
+    method: 'POST'
+    path: string
+    partNumbersBodyField: 'partNumbers'
+  }
+  abort: {
+    operationId: 'abortObjectUpload'
+    method: 'DELETE'
+    path: string
+  }
 }
 
 // The upload instructions returned by POST /objects for a file draft: the
@@ -439,10 +495,11 @@ export interface ObjectUploadInstructions {
   requiredHeaders: Record<string, string>
   urls: string[]
   parts: ObjectUploadPartDescriptor[]
+  workflow: ObjectUploadWorkflow
 }
 
 export type BackgroundJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled'
-export type KnownBackgroundJobType = 'archive_compress' | 'archive_extract'
+export type KnownBackgroundJobType = 'archive_compress' | 'archive_extract' | 'media_library_scan' | 'torrent_verify'
 export type BackgroundJobType = KnownBackgroundJobType | (string & {})
 
 export interface BackgroundJobProgress {
@@ -578,7 +635,7 @@ export interface Announcement {
   updatedAt: string
 }
 
-export type AuditActorType = 'user' | 'api_key' | 'anonymous' | 'system' | 'downloader'
+export type AuditActorType = 'user' | 'api_key' | 'oauth' | 'agent' | 'anonymous' | 'system' | 'device' | 'task-upload'
 
 export interface AuditEvent {
   id: string
@@ -586,6 +643,7 @@ export interface AuditEvent {
   userId: string | null
   actorType: AuditActorType
   actorRef: string | null
+  actorIssuer: string | null
   action: string
   targetType: string
   targetId: string | null
@@ -596,6 +654,11 @@ export interface AuditEvent {
     id: string | null
     name: string
     image: string | null
+  }
+  actor: {
+    name: string
+    image: string | null
+    resolved: boolean
   }
 }
 
@@ -690,11 +753,45 @@ export interface BrandingThemeValues {
   ring_color: string
 }
 
+// Style options: each has a few named levels designed and checked for contrast, and
+// its `default` level is the stock look. `BrandingProvider` writes the level as a
+// `data-zpan-<option>` attribute on <html>, and `globals.css` defines each level.
+export const BRANDING_STYLE_LEVELS = {
+  radius: ['compact', 'default', 'rounded'],
+  button: ['default', 'pill'],
+  depth: ['flat', 'default', 'raised'],
+  signin_background: ['plain', 'grid', 'spotlight'],
+  wordmark: ['solid', 'gradient'],
+} as const
+
+export type BrandingStyleOption = keyof typeof BRANDING_STYLE_LEVELS
+
+export type BrandingStyle = { [K in BrandingStyleOption]: (typeof BRANDING_STYLE_LEVELS)[K][number] }
+
+export const BRANDING_STYLE_OPTIONS = Object.keys(BRANDING_STYLE_LEVELS) as BrandingStyleOption[]
+
+export const DEFAULT_BRANDING_STYLE: BrandingStyle = {
+  radius: 'default',
+  button: 'default',
+  depth: 'default',
+  signin_background: 'plain',
+  wordmark: 'solid',
+}
+
+export function isBrandingStyleLevel<K extends BrandingStyleOption>(
+  option: K,
+  value: string,
+): value is BrandingStyle[K] {
+  return (BRANDING_STYLE_LEVELS[option] as readonly string[]).includes(value)
+}
+
 export interface BrandingThemeConfig {
   mode: BrandingThemeMode
   preset: BrandingThemePresetId
   custom: BrandingThemeValues | null
+  // Whether any colour is stored. Style options do not count: they leave the colours alone.
   configured: boolean
+  style: BrandingStyle
 }
 
 export const BRANDING_THEME_PRESETS: Record<BrandingThemePresetId, BrandingThemeValues> = {
@@ -749,5 +846,10 @@ export type BrandingThemeField =
   | 'theme_canvas_color'
   | 'theme_sidebar_accent_color'
   | 'theme_ring_color'
+  | 'theme_radius'
+  | 'theme_button'
+  | 'theme_depth'
+  | 'theme_signin_background'
+  | 'theme_wordmark'
 
 export type BrandingField = 'logo' | 'favicon' | 'wordmark_text' | 'hide_powered_by' | BrandingThemeField

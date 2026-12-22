@@ -56,3 +56,15 @@ Feature: Background jobs
     Given a job whose processing throws a non-domain error
     When it is run
     Then the error surfaces at the route boundary
+
+  @background-jobs/unsent-job-fails @api
+  Scenario: A job whose queue send fails is failed, not left queued
+    Given an archive job, a retry, or a torrent verification whose job is stored but whose queue send fails
+    When the request answers an error
+    Then the stored job is failed with the reason that it could not be queued, and it no longer counts as active
+
+  @background-jobs/extract-embedded-signatures @usecase
+  Scenario: A ZIP whose entry data holds ZIP signatures extracts intact
+    Given a ZIP written with data descriptors whose entry data contains ZIP signatures, such as a stored .docx or another ZIP
+    When it is extracted
+    Then exactly the entries in its central directory are extracted, each with its original bytes

@@ -1,3 +1,66 @@
+## v2.9.0 — 2026-08-30 · 外部 OAuth アプリと Agent アクセス
+
+### 新機能
+- **外部 OAuth アプリケーション** — ZPan は、保護対象リソースと認可サーバーのメタデータ、動的クライアント登録、PKCE、Rich Authorization Requests、ワークスペース対応の同意、DPoP バインドアクセストークン、トークン交換、JWT 失効を備えた、検出可能な OAuth 2.1 リソースになりました。
+- **アプリケーションと Grant の管理** — 管理者はインスタンス上で動的登録された全アプリを確認でき、ユーザーはアプリ名とクライアント ID、完全な scope 詳細、実際の最終使用日時を確認し、ワークスペース単位の Grant を取り消せます。
+- **自己記述型 Agent API** — 正規 OpenAPI 文書が OAuth scope と安定した operation ID を公開し、Arazzo がアップロードのライフサイクルを記述します。オブジェクト作成レスポンスは汎用コントローラー向けに、単一および multipart upload の正式な手順を返します。
+- **Realmroot 連携** — Agent Skills Discovery から、digest 固定の任意 `use-zpan` Skill、ワークスペース Context、最小権限の委任アクセスを公開します。Agent が作成したファイルやダウンロードには、表示と監査に使う実行者 ID が保持されます。
+- **統一認可** — ブラウザーセッション、API キー、ダウンローダー、委任 OAuth プリンシパルは、共通の scope、ワークスペース、ロール、リソース状態ポリシーを通過します。OAuth が通常の管理者制約を迂回することはありません。
+- **Agent 容量購入** — 委任アップロードは、コントローラー承認の x402 容量購入と永続的・テナント単位の冪等性により、クォータ不足から復旧できます。
+- **画像用カスタムドメイン** — カスタムドメインプロバイダーの設定と検証、Cloudflare hostname の自動設定、Workers と Node の両方で正しい公開画像リンクを生成できます。
+
+### 改善と修正
+- 無効な DPoP proof に対する明示的な challenge とサーバー診断を追加し、サインイン中の OAuth 継続、公式 Worker preview origin、登録クライアント scope の同期、複数ワークスペース同意を修正しました。
+- OAuth Grant の利用日時を実際の認証リクエストから、DB 書き込みを抑制しつつ更新します。取り消された Grant は、有効期間内のトークンも直ちに無効化します。
+- Cloudflare Workers の S3 コピーで署名済み `x-amz-copy-source` ヘッダーを保持し、アーカイブ処理、アプリ一覧、同意表示のリリース回帰も修正しました。
+- 実行者を識別できる監査表示とオンデマンドの作成者プロフィール、長いメタデータの制約、統一されたファイル操作メニューを追加しました。
+- WebDAV、ファイル閲覧、ダウンロード、認証のホットパスで DB 往復を削減し、階層キャッシュを追加しました。一覧は安定したカーソルページングとリアルタイム更新を使用します。
+- Worker キャッシュ初期化、ダウンローダーの bootstrap credential、容量購入の復旧、API キー永続化、CI 分離、Docker 検査、TypeScript 7 ツールチェーンを強化しました。
+
+> **互換性に関する注意：** 新しい永続 ID は不透明な Base62 値で、API クライアントは ID を解析してはいけません。v2.9 より前に作成された ID とリンクはそのまま使え、アップグレードに作業は不要です。任意の正規化は下記を参照してください。リソース API は正規 REST ルートと構造化エラーを使用します。最終 OAuth 契約では、固定 ZPan クライアント、Restish profile/plugin、credential helper、非標準 authorization-constraints 拡張を意図的に削除しました。
+
+### 任意：過去の ID の正規化
+
+ほとんどのインスタンスでは不要です。`pnpm ids:normalize` は v2.9 より前に書き込まれた ID を Base62 に書き換えます。その結果、**既存の共有・画像・招待リンクはすべて無効**になり、全員がサインアウトされ、OAuth の許可と動的クライアントは取り消され、すべてのダウンローダーは再ペアリングまで無効になります。API キーとデバイスコードは引き続き有効です。
+
+1. API、WebDAV、バックグラウンドジョブ、キューのコンシューマー、ダウンローダーを含むすべての書き込みを止め、古いプロセスや isolate をすべて停止します。進行中のマルチパートアップロード、アーカイブジョブ、ダウンロードタスクは完了させるか中止します。
+2. データベースをバックアップし、行数を記録します。D1 の場合はエクスポートし、ローカルの SQLite レプリカで作業します。
+3. ドライラン（既定、件数のみ表示）：`pnpm ids:normalize -- --sqlite ./copy.db`
+4. バックアップを残してレプリカに適用します。D1 の場合は SQL プランも出力します：`pnpm ids:normalize -- --sqlite ./copy.db --apply --backup ./copy.pre.db --emit-d1-sql ./plan.sql`
+   プランには新旧の公開トークンが含まれます。外部に出さず、ロールバック期間が過ぎたら削除してください。
+5. 新しいローカル D1 でプランを実行します。`PRAGMA foreign_key_check` が行を返さず、`_zpan_id_normalization_assertions` のすべての行が `violations = 0` である必要があります。
+6. 本番では同じプランを分割せず 1 回のバッチで実行します。D1 の制限を超える場合は中止してください。その規模のデータベースには段階的な移行が必要です。
+7. 共有、画像、アップロード、WebDAV、ダウンローダー、OAuth の確認が済んだら書き込みを再開し、旧リンクが無効になったことと再サインインが必要なことをユーザーに伝えます。
+
+ロールバックは、完全なバックアップを復元して前のビルドをデプロイします。削除されたセッションと許可は再構築できないため、その場で対応を逆に戻そうとしないでください。
+
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.9.0)
+
+## v2.8.3 — 2026-08-30
+
+### 修正
+- ワークスペースのバックグラウンドジョブ操作を編集者と管理者に限定。
+- ダウンローダー credential の認可を一元化し、Docker GeoIP データベースの取得元を更新。
+- リリース時のセキュリティ勧告を解消するため依存関係を更新。
+
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.3)
+
+## v2.8.2 — 2026-08-03
+
+### セキュリティ
+- 送信リクエストの SSRF 保護を迂回し得る IPv6 移行アドレスの派生形を遮断。
+- 通知メール内のユーザー制御コンテンツをエスケープ。
+- リリース依存関係を更新し、強化した認証スタックから OpenAPI クライアントを再生成。
+
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.2)
+
+## v2.8.1 — 2026-07-24
+
+### パフォーマンス
+- データベース経由のリクエストフローにおける D1 の書き込み増幅を削減。
+
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.1)
+
 ## v2.8.0 — 2026-07-24 · 管理分析と運用
 
 ### 新機能
@@ -32,7 +95,16 @@
 > リソースの status エンドポイントを使用します。ランディングページ形式の共有は、
 > 明示的に非公開へ設定しない限り、デフォルトで公開アクセス可能になりました。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.0)
+### アップグレード手順
+
+管理分析は v2.8 の初回起動時から集計を始めます。アップグレード前の登録履歴と最近のアクティビティを復元するには、アップグレードの公開後に同じバージョンのチェックアウトからバックフィルを 1 回実行します。まず `--apply` なしで変更内容を確認し、次に `--apply` を付けて実行します：
+
+- D1：`pnpm stats:backfill -- --d1 <your-database> --remote`
+- SQLite：`pnpm stats:backfill -- --sqlite <path>`
+
+再実行しても安全です。リモートの Turso データベースには対応していません。実行しない場合は、アップグレード前の分析が空になるだけです。
+
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.0)
 
 ## v2.7.4 — 2026-06-11
 
@@ -48,7 +120,7 @@
 - 管理フォームでデフォルトのクォータ値を正しく処理。
 - D1 クエリ失敗時に根本原因のチェーンを記録。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.4)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.4)
 
 ## v2.7.3 — 2026-06-09
 
@@ -73,7 +145,7 @@
 - アプリのバージョンを `package.json` から解決し、ビルド時に注入するように
   しました。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.3)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.3)
 
 ## v2.7.2 — 2026-06-07
 
@@ -83,7 +155,7 @@
 ### 修正
 - リモートダウンローダーのデータボリュームが Docker で書き込み可能になりました。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.2)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.2)
 
 ## v2.7.1 — 2026-06-07
 
@@ -94,7 +166,7 @@
 - ダウンローダーの割り当てをより確実にし、転送速度のレポートを正確化。
 - torrent のリッスンポートを公開し、Docker のダウンローダーでホストのホスト名を使用するようにしました。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.1)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.1)
 
 ## v2.7.0 — 2026-06-06 · リモートダウンロード、WebDAV ほか
 
@@ -119,7 +191,7 @@
 > **破壊的変更：** より厳格な RESTful API ルート。公開ダウンロードリンクが
 > `/dl/:token` から `/r/:token` へ移動。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.0)
 
 ## v2.6.2 — 2026-05-11
 
@@ -129,14 +201,14 @@
 ### 修正
 - ストレージプランのテーブルレイアウト、ギフトカードのマスキング、チェックアウト/注文履歴ダイアログ。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.2)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.2)
 
 ## v2.6.1 — 2026-05-10
 
 ### 修正
 - チェックアウトのリダイレクトフローと、サイドバーのストレージクォータ表示。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.1)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.1)
 
 ## v2.6.0 — 2026-05-10 · Pro ライセンスとクォータストア
 
@@ -155,7 +227,7 @@
 - Billing を管理パネルへ移動。管理画面でのクォータ単位、ユーザークォータ、アバター。
 - クラウドのトラフィック使用量をバックグラウンド同期。ダウンロードリンクで月間トラフィックを強制。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.0)
 
 ## v2.5.0 — 2026-04-23 · どこへでもデプロイ
 
@@ -169,14 +241,14 @@
 ### 修正
 - 設定タブ全体のビジュアルデザインを統一し、不足していたアバターの i18n を追加。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.5.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.5.0)
 
 ## v2.4.1 — 2026-04-22
 
 ### 修正
 - ポート 8222 での Docker 404 を解消し、イメージビルドを簡素化。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.1)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.1)
 
 ## v2.4.0 — 2026-04-22 · 画像ホスティング
 
@@ -192,7 +264,7 @@
 
 > **破壊的変更：** 公開リンクを `/r/:token` の下に統一。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.0)
 
 ## v2.3.0 — 2026-04-21 · 共有
 
@@ -208,7 +280,7 @@
 - Finder スタイルの名前競合解決、共有パスワード誤りでの正しい 403、
   公開ビューカウントの重複排除。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.3.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.3.0)
 
 ## v2.2.0 — 2026-04-19 · チーム
 
@@ -222,7 +294,7 @@
 ### 修正
 - チームリストのフィルタリングとメンバー数。Teams エントリをアバターメニューへ移動。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.2.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.2.0)
 
 ## v2.1.0 — 2026-04-14 · 認証とオンボーディング
 
@@ -236,14 +308,14 @@
 ### 修正
 - 招待コードの検証と、サイドバーのダークモード描画。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.1.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.1.0)
 
 ## v2.0.2 — 2026-04-12
 
 ### 新機能
 - デスクトップ、タブレット、モバイル向けのレスポンシブレイアウトと、適応的なモバイルプレビュー。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.2)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.2)
 
 ## v2.0.1 — 2026-04-12
 
@@ -254,7 +326,7 @@
 - Cloudflare Workers のデプロイと認証設定（baseURL/trusted
   origins の推論、`nodejs_compat_v2`）。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.1)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.1)
 
 ## v2.0.0 — 2026-04-12 · TypeScript への書き直し
 
@@ -269,7 +341,7 @@
 ### 修正
 - サーバーサイドのグローバル検索（Enter でトリガー）とメディアプレビューの描画。
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.0)
+[完全なリリースノート ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.0)
 
 ---
 

@@ -1,3 +1,66 @@
+## v2.9.0 — 2026-08-30 · 외부 OAuth 앱 및 Agent 접근
+
+### 새로운 기능
+- **외부 OAuth 애플리케이션** — ZPan은 보호 리소스 및 권한 부여 서버 메타데이터, 동적 클라이언트 등록, PKCE, Rich Authorization Requests, 워크스페이스 인식 동의, DPoP 바인딩 액세스 토큰, 토큰 교환, JWT 폐기를 제공하는 검색 가능한 OAuth 2.1 리소스가 되었습니다.
+- **애플리케이션 및 Grant 관리** — 관리자는 인스턴스에 동적으로 등록된 모든 앱을 확인할 수 있습니다. 사용자는 앱 이름과 클라이언트 ID, 전체 scope 상세 정보, 실제 마지막 사용 시간을 확인하고 워크스페이스별 Grant를 폐기할 수 있습니다.
+- **자기 설명형 Agent API** — 표준 OpenAPI 문서가 OAuth scope와 안정적인 operation ID를 공개하고, Arazzo가 업로드 수명 주기를 설명합니다. 객체 생성 응답은 범용 컨트롤러에 단일 및 multipart upload의 권위 있는 지침을 제공합니다.
+- **Realmroot 통합** — Agent Skills Discovery가 digest로 고정된 선택적 `use-zpan` Skill, 워크스페이스 Context, 최소 권한 위임 접근을 게시합니다. Agent가 만든 파일과 다운로드에는 사용자 표시 및 감사용 행위자 ID가 보존됩니다.
+- **통합 권한 부여** — 브라우저 세션, API 키, 다운로더, 위임 OAuth 주체는 동일한 scope, 워크스페이스, 역할 및 리소스 상태 정책을 거칩니다. OAuth는 일반 관리자 제약을 우회하지 않습니다.
+- **Agent 용량 구매** — 위임 업로드는 컨트롤러가 승인한 x402 용량 구매와 지속적이고 테넌트 범위의 멱등성을 통해 부족한 할당량에서 복구할 수 있습니다.
+- **사용자 지정 이미지 도메인** — 사용자 지정 도메인 공급자를 구성하고 검증하며 Cloudflare hostname 설정을 자동화하고 Workers 및 Node 배포에서 올바른 공개 이미지 링크를 제공합니다.
+
+### 개선 및 수정
+- 잘못된 DPoP proof에 명시적 challenge와 서버 진단을 추가하고, 로그인 중 OAuth 연속성, 공식 Worker preview origin 신뢰, 등록 클라이언트 scope 동기화, 다중 워크스페이스 동의 처리를 수정했습니다.
+- OAuth Grant 활동은 제한된 DB 쓰기로 실제 인증 요청에서 갱신됩니다. 폐기된 Grant는 아직 유효한 토큰도 즉시 무효화합니다.
+- Cloudflare Workers의 S3 복사 요청에서 서명된 `x-amz-copy-source` 헤더를 보존하고 아카이브 처리, 앱 목록, 동의 표시의 릴리스 회귀를 수정했습니다.
+- 행위자 인식 감사 표시와 주문형 생성자 프로필을 추가하고, 파일 및 프로필 화면의 긴 메타데이터를 제한하며 파일 작업 메뉴를 통합했습니다.
+- WebDAV, 파일 탐색, 다운로드, 인증 hot path의 DB 왕복을 줄이고 계층형 캐시를 추가했습니다. 목록은 안정적인 커서 페이지네이션과 실시간 업데이트를 사용합니다.
+- Worker 캐시 초기화, 다운로더 bootstrap credential, 용량 구매 복구, API 키 영속성, CI 격리, Docker 검사, TypeScript 7 도구 체인을 강화했습니다.
+
+> **호환성 참고:** 새로운 영구 식별자는 불투명한 Base62 값이며 API 클라이언트는 ID를 해석해서는 안 됩니다. v2.9 이전에 만든 ID와 링크는 그대로 동작하며 업그레이드에 별도 작업이 필요 없습니다. 선택적 정규화는 아래를 참고하세요. 리소스 API는 표준 REST 경로와 구조화된 오류를 사용합니다. 최종 OAuth 계약에서는 고정 ZPan 클라이언트, Restish profile/plugin, credential helper, 비표준 authorization-constraints 확장을 의도적으로 제거했습니다.
+
+### 선택: 과거 ID 정규화
+
+대부분의 인스턴스는 건너뛰어야 합니다. `pnpm ids:normalize`는 v2.9 이전에 기록된 ID를 Base62로 다시 씁니다. 그 대가로 **기존의 모든 공유, 이미지, 초대 링크가 끊기고**, 모든 사용자가 로그아웃되며, OAuth 권한과 동적 클라이언트가 취소되고, 모든 다운로더는 다시 페어링할 때까지 비활성화됩니다. API 키와 디바이스 코드는 계속 유효합니다.
+
+1. API, WebDAV, 백그라운드 작업, 큐 소비자, 다운로더를 포함한 모든 쓰기를 멈추고 이전 프로세스나 isolate를 모두 중지합니다. 진행 중인 멀티파트 업로드, 압축 작업, 다운로드 작업은 완료하거나 중단합니다.
+2. 데이터베이스를 백업하고 행 수를 기록합니다. D1은 내보낸 뒤 로컬 SQLite 복제본에서 작업합니다.
+3. 드라이런(기본값, 개수만 출력): `pnpm ids:normalize -- --sqlite ./copy.db`
+4. 백업을 남기고 복제본에 적용합니다. D1은 SQL 계획도 생성합니다: `pnpm ids:normalize -- --sqlite ./copy.db --apply --backup ./copy.pre.db --emit-d1-sql ./plan.sql`
+   계획에는 이전 및 새 공개 토큰이 들어 있습니다. 외부에 공유하지 말고 롤백 기간이 지나면 삭제하세요.
+5. 새 로컬 D1에서 계획을 실행합니다. `PRAGMA foreign_key_check`는 행을 반환하지 않아야 하고, `_zpan_id_normalization_assertions`의 모든 행은 `violations = 0`이어야 합니다.
+6. 프로덕션에서는 같은 계획을 나누지 말고 한 번의 배치로 실행합니다. D1 한도를 넘으면 중단하세요. 그 규모의 데이터베이스는 단계적 마이그레이션이 필요합니다.
+7. 공유, 이미지, 업로드, WebDAV, 다운로더, OAuth 점검이 통과하면 쓰기를 다시 열고, 이전 링크가 끊겼으며 다시 로그인해야 한다고 사용자에게 알립니다.
+
+롤백하려면 전체 백업을 복원하고 이전 빌드를 배포합니다. 삭제된 세션과 권한은 다시 만들 수 없으므로 매핑을 제자리에서 되돌리려 하지 마세요.
+
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.9.0)
+
+## v2.8.3 — 2026-08-30
+
+### 수정
+- 워크스페이스 백그라운드 작업 제어를 편집자와 관리자로 제한했습니다.
+- 다운로더 credential 권한 부여를 중앙화하고 Docker GeoIP 데이터베이스 소스를 갱신했습니다.
+- 릴리스 보안 권고를 해결하도록 의존성을 갱신했습니다.
+
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.3)
+
+## v2.8.2 — 2026-08-03
+
+### 보안
+- 아웃바운드 요청 SSRF 보호를 우회할 수 있는 IPv6 전환 주소 변형을 차단했습니다.
+- 알림 이메일의 사용자 제어 콘텐츠를 이스케이프했습니다.
+- 릴리스 의존성을 갱신하고 강화된 인증 스택에서 OpenAPI 클라이언트를 다시 생성했습니다.
+
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.2)
+
+## v2.8.1 — 2026-07-24
+
+### 성능
+- 데이터베이스 기반 요청 흐름에서 D1 쓰기 증폭을 줄였습니다.
+
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.1)
+
 ## v2.8.0 — 2026-07-24 · 관리자 분석 및 운영
 
 ### 기능
@@ -30,7 +93,16 @@
 > 리소스 상태 엔드포인트를 사용합니다. 랜딩 페이지 공유는 명시적으로 비공개로
 > 설정하지 않는 한 기본적으로 공개됩니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.0)
+### 업그레이드 단계
+
+관리 분석은 v2.8이 처음 실행될 때부터 집계를 시작합니다. 업그레이드 이전의 가입 기록과 최근 활동을 복구하려면 업그레이드가 적용된 뒤 같은 버전의 체크아웃에서 백필을 한 번 실행하세요. 먼저 `--apply` 없이 실행해 변경 내용을 확인한 다음 `--apply`를 붙여 실행합니다:
+
+- D1: `pnpm stats:backfill -- --d1 <your-database> --remote`
+- SQLite: `pnpm stats:backfill -- --sqlite <path>`
+
+다시 실행해도 안전합니다. 원격 Turso 데이터베이스는 지원하지 않습니다. 건너뛰면 업그레이드 이전의 분석만 비어 있게 됩니다.
+
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.8.0)
 
 ## v2.7.4 — 2026-06-11
 
@@ -46,7 +118,7 @@
 - 관리자 양식에서 기본 할당량 값을 올바르게 처리합니다.
 - D1 쿼리 실패 시 근본 원인 체인을 기록합니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.4)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.4)
 
 ## v2.7.3 — 2026-06-09
 
@@ -70,7 +142,7 @@
   분할)를 적용하고 월간 초기화를 예약 작업으로 옮겼습니다.
 - 앱 버전을 이제 `package.json`에서 해석하고 빌드 시점에 주입합니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.3)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.3)
 
 ## v2.7.2 — 2026-06-07
 
@@ -80,7 +152,7 @@
 ### 수정
 - 원격 다운로더의 데이터 볼륨이 이제 Docker에서 쓰기 가능합니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.2)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.2)
 
 ## v2.7.1 — 2026-06-07
 
@@ -91,7 +163,7 @@
 - 더 안정적인 다운로더 할당과 정확한 전송 속도 보고.
 - 토렌트 수신 포트를 노출하고 Docker에서 다운로더에 호스트 호스트명을 사용합니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.1)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.1)
 
 ## v2.7.0 — 2026-06-06 · 원격 다운로드, WebDAV 등
 
@@ -116,7 +188,7 @@
 > **호환성 변경:** 더 엄격한 RESTful API 라우트; 공개 다운로드 링크가
 > `/dl/:token`에서 `/r/:token`으로 이동했습니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.7.0)
 
 ## v2.6.2 — 2026-05-11
 
@@ -126,14 +198,14 @@
 ### 수정
 - 스토리지 요금제 표 레이아웃, 기프트 카드 마스킹, 결제/주문 내역 대화상자.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.2)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.2)
 
 ## v2.6.1 — 2026-05-10
 
 ### 수정
 - 결제 리디렉션 흐름과 사이드바 스토리지 할당량 표시.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.1)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.1)
 
 ## v2.6.0 — 2026-05-10 · Pro 라이선스 및 할당량 스토어
 
@@ -152,7 +224,7 @@
 - 결제를 관리 패널로 이동; 관리자의 할당량 단위, 사용자 할당량, 아바타.
 - 클라우드 트래픽 사용량의 백그라운드 동기화; 다운로드 링크에 월간 트래픽 적용.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.6.0)
 
 ## v2.5.0 — 2026-04-23 · 어디서나 배포
 
@@ -166,14 +238,14 @@
 ### 수정
 - 설정 탭 전반의 시각적 디자인을 통일하고 누락된 아바타 i18n을 추가했습니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.5.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.5.0)
 
 ## v2.4.1 — 2026-04-22
 
 ### 수정
 - 8222 포트의 Docker 404 문제를 해결하고 이미지 빌드를 단순화했습니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.1)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.1)
 
 ## v2.4.0 — 2026-04-22 · 이미지 호스팅
 
@@ -189,7 +261,7 @@
 
 > **호환성 변경:** 공개 링크가 `/r/:token`으로 통일되었습니다.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.4.0)
 
 ## v2.3.0 — 2026-04-21 · 공유
 
@@ -205,7 +277,7 @@
 - Finder 스타일 이름 충돌 해결, 잘못된 공유 비밀번호에 대한 올바른 403,
   중복 제거된 공개 조회수.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.3.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.3.0)
 
 ## v2.2.0 — 2026-04-19 · 팀
 
@@ -218,7 +290,7 @@
 ### 수정
 - 팀 목록 필터링과 멤버 수; Teams 항목을 아바타 메뉴로 이동.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.2.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.2.0)
 
 ## v2.1.0 — 2026-04-14 · 인증 및 온보딩
 
@@ -232,14 +304,14 @@
 ### 수정
 - 초대 코드 검증과 사이드바 다크 모드 렌더링.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.1.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.1.0)
 
 ## v2.0.2 — 2026-04-12
 
 ### 기능
 - 데스크톱, 태블릿, 모바일을 위한 반응형 레이아웃과 적응형 모바일 미리보기.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.2)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.2)
 
 ## v2.0.1 — 2026-04-12
 
@@ -250,7 +322,7 @@
 - Cloudflare Workers를 위한 배포 및 인증 구성 (baseURL/신뢰할 수 있는
   오리진 추론, `nodejs_compat_v2`).
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.1)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.1)
 
 ## v2.0.0 — 2026-04-12 · TypeScript 재작성
 
@@ -265,7 +337,7 @@
 ### 수정
 - 서버 측 전역 검색(Enter로 실행)과 미디어 미리보기 렌더링.
 
-[Full release notes ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.0)
+[전체 릴리스 노트 ↗](https://github.com/saltbo/zpan/releases/tag/v2.0.0)
 
 ---
 

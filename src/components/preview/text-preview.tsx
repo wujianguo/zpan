@@ -1,3 +1,4 @@
+import i18next from 'i18next'
 import { type FC, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { PreviewType } from '@/lib/file-types'
@@ -18,7 +19,7 @@ export function TextPreview({ url, filename, previewType }: TextPreviewProps) {
     const controller = new AbortController()
     fetch(url, { signal: controller.signal })
       .then((res) => {
-        if (!res.ok) throw new Error('Failed to fetch')
+        if (!res.ok) throw new Error(i18next.t('preview.loadError'))
         return res.text()
       })
       .then(setContent)
@@ -68,7 +69,7 @@ function MarkdownRenderer({ content }: { content: string }) {
 
   const { Markdown, remarkGfm } = modules
   return (
-    <div className="prose prose-sm dark:prose-invert max-w-none p-4">
+    <div className="prose prose-sm prose-zpan max-w-none p-4">
       <Markdown remarkPlugins={[remarkGfm]}>{content}</Markdown>
     </div>
   )

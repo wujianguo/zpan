@@ -1,8 +1,15 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
-import { pageQuerySchema, pageSchema } from '@shared/schemas'
-import { requireAdmin } from '../../middleware/auth'
-import type { Env } from '../../middleware/platform'
-import { type InviteCodeRecord, unauthorized } from '../../usecases/ports'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
+import {
+  cursorPageQuerySchema,
+  cursorPageSchema,
+  type InviteCode,
+  type InviteCodeListItem as InviteCodeListItemDTO,
+  inviteCodeListItemSchema,
+  inviteCodeSchema,
+  opaqueIdSchema,
+} from '@shared/schemas'
+import { type InviteCodeListItem, type InviteCodeRecord, unauthorized } from '../../usecases/ports'
 import {
   deleteInviteCode,
   generateInviteCodes,
@@ -10,31 +17,32 @@ import {
   validateInviteCode,
 } from '../../usecases/site/invite-code'
 import { authRoute, errorResponse, jsonBody, jsonContent } from '../openapi'
+import {
+  createdAtIdCursorCodec,
+  decodeOptionalPageToken,
+  encodeNextPageToken,
+  pageQueryFingerprint,
+} from '../page-token'
+import { createRouter } from '../router'
 
-const inviteCodeSchema = z
-  .object({
-    id: z.string(),
-    code: z.string(),
-    createdBy: z.string(),
-    usedBy: z.string().nullable(),
-    usedAt: z.string().nullable(),
-    expiresAt: z.string().nullable(),
-    createdAt: z.string(),
-  })
-  .openapi('InviteCode')
-
-type InviteCodeDTO = z.infer<typeof inviteCodeSchema>
-
-function toInviteCodeDTO(r: InviteCodeRecord): InviteCodeDTO {
+function toInviteCodeDTO(r: InviteCodeRecord): InviteCode {
   return {
-    ...r,
+    id: r.id,
+    code: r.code,
+    createdBy: r.createdBy,
+    usedBy: r.usedBy,
     usedAt: r.usedAt ? r.usedAt.toISOString() : null,
     expiresAt: r.expiresAt ? r.expiresAt.toISOString() : null,
     createdAt: r.createdAt.toISOString(),
   }
 }
 
-const inviteCodeListSchema = pageSchema(inviteCodeSchema, 'InviteCodeList')
+function toInviteCodeListItemDTO(r: InviteCodeListItem): InviteCodeListItemDTO {
+  const dto = toInviteCodeDTO(r)
+  return r.usedByUser ? { ...dto, usedByUser: r.usedByUser } : dto
+}
+
+const inviteCodeListSchema = cursorPageSchema(inviteCodeListItemSchema, 'InviteCodeList')
 
 const generateSchema = z.object({
   count: z.number().int().min(1).max(100),
@@ -44,33 +52,34 @@ const generateSchema = z.object({
 const validateSchema = z.object({
   code: z
     .string()
-    .length(8)
-    .regex(/^[0-9A-Z]{8}$/),
+    .length(10)
+    .regex(/^[A-Za-z0-9]{10}$/),
 })
 
 const listRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.INVITE_CODES_READ], siteRole: 'admin' },
   {
     operationId: 'listInviteCodes',
     summary: 'List invite codes',
     tags: ['Invite Codes'],
     method: 'get',
     path: '/',
-    middleware: [requireAdmin] as const,
-    request: { query: pageQuerySchema },
-    responses: { 200: jsonContent(inviteCodeListSchema, 'Invite codes') },
+    request: { query: cursorPageQuerySchema },
+    responses: {
+      200: jsonContent(inviteCodeListSchema, 'Invite codes'),
+      400: errorResponse('Invalid page token'),
+    },
   },
 )
 
 const generateRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.INVITE_CODES_CREATE], siteRole: 'admin' },
   {
     operationId: 'generateInviteCodes',
     summary: 'Generate invite codes',
     tags: ['Invite Codes'],
     method: 'post',
     path: '/',
-    middleware: [requireAdmin] as const,
     request: jsonBody(generateSchema),
     responses: {
       201: jsonContent(z.object({ codes: z.array(inviteCodeSchema) }), 'Generated invite codes'),
@@ -80,15 +89,14 @@ const generateRoute = authRoute(
 )
 
 const deleteRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.INVITE_CODES_DELETE], siteRole: 'admin' },
   {
     operationId: 'deleteInviteCode',
     summary: 'Delete invite code',
     tags: ['Invite Codes'],
     method: 'delete',
     path: '/{id}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       204: { description: 'Deleted invite code' },
       409: errorResponse('Cannot delete a used invite code'),
@@ -98,7 +106,7 @@ const deleteRoute = authRoute(
 )
 
 const validateRoute = authRoute(
-  { access: 'public' },
+  { public: true },
   {
     operationId: 'validateInviteCode',
     summary: 'Validate an invite code',
@@ -112,11 +120,22 @@ const validateRoute = authRoute(
   },
 )
 
-export const adminInviteCodes = new OpenAPIHono<Env>()
+export const adminInviteCodes = createRouter()
   .openapi(listRoute, async (c) => {
-    const { page, pageSize } = c.req.valid('query')
-    const result = await listInviteCodes(c.get('deps'), { page, pageSize })
-    return c.json({ items: result.items.map(toInviteCodeDTO), total: result.total, page, pageSize }, 200)
+    const { pageSize, pageToken } = c.req.valid('query')
+    const page = {
+      query: await pageQueryFingerprint({ resource: 'invite-codes', pageSize }),
+      codec: createdAtIdCursorCodec,
+    }
+    const after = await decodeOptionalPageToken(c.get('platform'), pageToken, page)
+    const result = await listInviteCodes(c.get('deps'), { pageSize, after })
+    return c.json(
+      {
+        items: result.items.map(toInviteCodeListItemDTO),
+        nextPageToken: await encodeNextPageToken(c.get('platform'), result.nextBoundary, page),
+      },
+      200,
+    )
   })
   .openapi(generateRoute, async (c) => {
     const userId = c.get('userId')
@@ -132,7 +151,7 @@ export const adminInviteCodes = new OpenAPIHono<Env>()
     return c.body(null, 204)
   })
 
-export const publicInviteCodes = new OpenAPIHono<Env>().openapi(validateRoute, async (c) => {
+export const publicInviteCodes = createRouter().openapi(validateRoute, async (c) => {
   const { code } = c.req.valid('json')
   return c.json(await validateInviteCode(c.get('deps'), code), 200)
 })

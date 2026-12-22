@@ -1,6 +1,7 @@
 import type { ImageDomainProviderResponse, ImageDomainSettings, UpdateImageDomainSettingsInput } from '@shared/schemas'
-import { nanoid } from 'nanoid'
+import { generateToken } from '../../../shared/ids'
 import { cacheVerifiedImageDomain, invalidateImageDomain } from '../image-hosting/domain-cache'
+import { domainErrorMessage, providerErrorMessage, storedDomainError } from '../image-hosting/domain-errors'
 import type {
   ImageDomainProviderConfig,
   ImageDomainProviderGateway,
@@ -8,7 +9,7 @@ import type {
   ImageHostingConfigRepo,
   SystemOptionsRepo,
 } from '../ports'
-import { badRequest, IMAGE_DOMAIN_OPTION_KEYS } from '../ports'
+import { badRequest, type ErrorText, externalError, IMAGE_DOMAIN_OPTION_KEYS } from '../ports'
 
 export type ImageDomainProviderDeps = {
   imageDomains: ImageDomainProviderGateway
@@ -51,7 +52,7 @@ export async function getImageDomainProvider(
             hostname: row.customDomain,
             provider: row.domainProvider,
             status: row.domainStatus,
-            error: row.domainError,
+            error: domainErrorMessage(row.domainError),
             lastCheckedAt: row.domainLastCheckedAt?.toISOString() ?? null,
           },
         ]
@@ -77,7 +78,7 @@ export async function getImageDomainProvider(
     settings: maskedSettings(config),
     status,
     lastTestedAt: config.lastTestedAt?.toISOString() ?? null,
-    error: config.error,
+    error: config.error ? providerErrorMessage(config.error) : null,
     domains,
   }
 }
@@ -116,7 +117,7 @@ function optionEntries(input: UpdateImageDomainSettingsInput, apiToken: string |
 export async function saveImageDomainProvider(
   deps: Pick<ImageDomainProviderDeps, 'imageDomains' | 'imageHostingConfigs' | 'systemOptions' | 'cache'>,
   input: UpdateImageDomainSettingsInput,
-): Promise<void> {
+): Promise<{ warning: string | null }> {
   const previous = await deps.imageDomains.getConfig()
   const domains = await deps.imageHostingConfigs.listWithDomains()
   const existingToken = await deps.systemOptions.getValue(IMAGE_DOMAIN_OPTION_KEYS.cloudflareApiToken)
@@ -137,14 +138,7 @@ export async function saveImageDomainProvider(
         input.cloudflare.routingMode === 'origin' &&
         previousCloudflare.originHostname !== input.cloudflare.originHostname))
   const externalBindingsInvalidated = cloudflareScopeChanged || providerDisabled
-  if (externalBindingsInvalidated && previous) {
-    await Promise.all(
-      domains
-        .filter((domain) => domain.providerHostnameId)
-        .map((domain) => deps.imageDomains.deprovision(previous, domain.providerHostnameId)),
-    )
-    await deps.imageDomains.teardown(previous)
-  }
+  const warning = externalBindingsInvalidated && previous ? await removeExternalBindings(deps, previous, domains) : null
 
   await deps.systemOptions.setMany(optionEntries(input, apiToken))
   const preserveExternalIds =
@@ -155,6 +149,31 @@ export async function saveImageDomainProvider(
         !externalBindingsInvalidated))
   await deps.imageHostingConfigs.markAllDomainsPending(input.provider, preserveExternalIds)
   await Promise.all(domains.map((domain) => invalidateImageDomain(deps, domain.customDomain)))
+  return { warning }
+}
+
+const CLEANUP_FAILED: ErrorText =
+  'The previous Cloudflare setup could not be removed. Delete its custom hostnames, rewrite rule, and Worker route in Cloudflare by hand.'
+
+// The old provider's hostnames and Worker routing are removed best-effort: a token that no
+// longer works must not keep the admin from switching away from it. What could not be
+// removed is reported back as a product message; Cloudflare's own text goes to the log.
+async function removeExternalBindings(
+  deps: Pick<ImageDomainProviderDeps, 'imageDomains'>,
+  previous: ImageDomainProviderConfig,
+  domains: ImageHostingConfigRecord[],
+): Promise<string | null> {
+  const results = await Promise.allSettled([
+    ...domains
+      .filter((domain) => domain.providerHostnameId)
+      .map((domain) => deps.imageDomains.deprovision(previous, domain.providerHostnameId)),
+    deps.imageDomains.teardown(previous),
+  ])
+  const failures = results.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []))
+  for (const failure of failures) {
+    console.warn(`image_domain.provider.cleanup_failed error=${failure instanceof Error ? failure.message : failure}`)
+  }
+  return failures.length > 0 ? CLEANUP_FAILED : null
 }
 
 async function provisionDomain(
@@ -171,8 +190,8 @@ async function provisionDomain(
     domainProvider: config.settings.provider,
     providerHostnameId: result.externalId,
     domainStatus: result.status,
-    domainError: result.error,
-    verificationToken: config.settings.provider === 'manual' ? (row.verificationToken ?? nanoid(32)) : null,
+    domainError: storedDomainError(row.customDomain, result.error),
+    verificationToken: config.settings.provider === 'manual' ? (row.verificationToken ?? generateToken(33)) : null,
     domainLastCheckedAt: new Date(),
     domainVerifiedAt: result.status === 'verified' ? new Date() : null,
   })
@@ -198,9 +217,9 @@ export async function testImageDomainProvider(deps: ImageDomainProviderDeps): Pr
     const message = error instanceof Error ? error.message : String(error)
     await deps.systemOptions.setMany([
       { key: IMAGE_DOMAIN_OPTION_KEYS.lastTestedAt, value: new Date().toISOString() },
-      { key: IMAGE_DOMAIN_OPTION_KEYS.error, value: message },
+      { key: IMAGE_DOMAIN_OPTION_KEYS.error, value: providerErrorMessage(message) },
     ])
-    throw badRequest(message)
+    throw externalError(badRequest, message, 'The custom-domain provider test failed. Check its settings.')
   }
 }
 
@@ -224,7 +243,7 @@ export async function reconcileImageDomains(
           await deps.imageHostingConfigs.update(row.orgId, {
             providerHostnameId: result.externalId,
             domainStatus: result.status,
-            domainError: result.error,
+            domainError: storedDomainError(row.customDomain as string, result.error),
             domainLastCheckedAt: checkedAt,
             domainVerifiedAt: result.status === 'verified' ? checkedAt : null,
           })
@@ -234,7 +253,10 @@ export async function reconcileImageDomains(
         } catch (error) {
           await deps.imageHostingConfigs.update(row.orgId, {
             domainStatus: 'failed',
-            domainError: error instanceof Error ? error.message : String(error),
+            domainError: storedDomainError(
+              row.customDomain as string,
+              error instanceof Error ? error.message : String(error),
+            ),
             domainLastCheckedAt: new Date(),
             domainVerifiedAt: null,
           })

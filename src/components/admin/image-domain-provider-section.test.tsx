@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { getImageDomainProvider, saveImageDomainProvider, testImageDomainProvider } from '@/lib/api'
+import { ApiError, getImageDomainProvider, saveImageDomainProvider, testImageDomainProvider } from '@/lib/api'
 import { ImageDomainProviderSection } from './image-domain-provider-section'
 
 const locale = vi.hoisted(() => ({ value: 'en' as 'en' | 'zh' }))
@@ -96,8 +97,9 @@ vi.mock('react-i18next', () => ({
     },
   }),
 }))
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
-vi.mock('@/lib/api', () => ({
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }))
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import('@/lib/api')>()).ApiError,
   getImageDomainProvider: vi.fn(),
   saveImageDomainProvider: vi.fn(),
   testImageDomainProvider: vi.fn(),
@@ -140,7 +142,7 @@ function renderSection() {
 
 beforeEach(() => {
   vi.mocked(getImageDomainProvider).mockResolvedValue(response)
-  vi.mocked(saveImageDomainProvider).mockResolvedValue({ success: true })
+  vi.mocked(saveImageDomainProvider).mockResolvedValue({ success: true, warning: null })
   vi.mocked(testImageDomainProvider).mockResolvedValue({ success: true })
   vi.stubGlobal(
     'ResizeObserver',
@@ -171,6 +173,18 @@ describe('ImageDomainProviderSection', () => {
     expect(view.getByText(new RegExp(count))).toBeTruthy()
   })
 
+  it('shows the stored provider error the server sends [spec: error-messages/image-domain-status]', async () => {
+    locale.value = 'zh'
+    vi.mocked(getImageDomainProvider).mockResolvedValue({
+      ...response,
+      status: 'error',
+      error: '请为 DNS 记录 ssl.example.com 开启 Cloudflare 代理',
+    })
+    const view = renderSection()
+    fireEvent.click(await view.findByRole('button', { name: '编辑' }))
+    expect(await view.findByText('请为 DNS 记录 ssl.example.com 开启 Cloudflare 代理')).toBeTruthy()
+  })
+
   it('saves manual A and AAAA records as structured values', async () => {
     const view = renderSection()
     fireEvent.click(await view.findByRole('button', { name: 'Edit' }))
@@ -192,6 +206,59 @@ describe('ImageDomainProviderSection', () => {
     )
   })
 
+  it('shows a DNS record the server rejects under the records field [spec: form-errors/admin-drawer]', async () => {
+    vi.mocked(saveImageDomainProvider).mockRejectedValue(
+      new ApiError(400, {
+        error: {
+          code: 400,
+          message: 'CNAME value must be a hostname',
+          status: 'INVALID_ARGUMENT',
+          details: [{ reason: 'INVALID_ARGUMENT', domain: 'zpan.dev', metadata: { field: 'manual.records.0.value' } }],
+        },
+      }),
+    )
+    const view = renderSection()
+    fireEvent.click(await view.findByRole('button', { name: 'Edit' }))
+    const records = view.getByLabelText('DNS records')
+    fireEvent.change(records, { target: { value: 'CNAME not a host' } })
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+
+    const error = await view.findByText('CNAME value must be a hostname')
+    expect(records.getAttribute('aria-invalid')).toBe('true')
+    expect(records.getAttribute('aria-describedby')).toContain(error.id)
+    expect(view.queryByRole('alert')).toBeNull()
+  })
+
+  it('shows a rejected save that names no field above the save button [spec: form-errors/admin-drawer]', async () => {
+    vi.mocked(saveImageDomainProvider).mockRejectedValue(new Error('Provider unavailable'))
+    const view = renderSection()
+    fireEvent.click(await view.findByRole('button', { name: 'Edit' }))
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+
+    expect((await view.findByRole('alert')).textContent).toBe('Provider unavailable')
+    expect(view.getByLabelText('DNS records').getAttribute('aria-invalid')).toBeNull()
+  })
+
+  it('confirms a save without a cleanup warning', async () => {
+    const view = renderSection()
+    fireEvent.click(await view.findByRole('button', { name: 'Edit' }))
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(toast.success).toHaveBeenCalledOnce())
+    expect(toast.warning).not.toHaveBeenCalled()
+  })
+
+  it('shows the server warning when the old Cloudflare setup could not be removed [spec: image-hosting-config/switch-provider-cleanup-failure]', async () => {
+    const warning = 'The previous Cloudflare setup could not be removed.'
+    vi.mocked(saveImageDomainProvider).mockResolvedValue({ success: true, warning })
+    const view = renderSection()
+    fireEvent.click(await view.findByRole('button', { name: 'Edit' }))
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith('Saved', expect.objectContaining({ description: warning })),
+    )
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+
   it('runs the provider test action', async () => {
     const view = renderSection()
     fireEvent.click(await view.findByRole('button', { name: 'Test configuration' }))
@@ -201,7 +268,7 @@ describe('ImageDomainProviderSection', () => {
   it('shows the Pro badge and disables provider changes for Community', async () => {
     entitlement.enabled = false
     const view = renderSection()
-    expect(await view.findByText('Pro')).toBeTruthy()
+    expect(await view.findByText('common.proBadge')).toBeTruthy()
     expect(view.getByText('Unlock image custom domains')).toBeTruthy()
     expect(view.getByRole('button', { name: 'Edit' }).hasAttribute('disabled')).toBe(true)
     expect(view.getByRole('button', { name: 'Test configuration' }).hasAttribute('disabled')).toBe(true)

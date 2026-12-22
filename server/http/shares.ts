@@ -1,9 +1,9 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
 import { AuthorizationScope } from '@shared/authorization'
 import type { Context } from 'hono'
 import { getCookie, setCookie } from 'hono/cookie'
 import { ZPAN_CLOUD_URL_DEFAULT } from '../../shared/constants'
-import { cursorPageSchema } from '../../shared/schemas'
+import { cursorPageSchema, opaqueIdSchema, opaqueTokenSchema, shareTokenSchema } from '../../shared/schemas'
 import {
   createShareRequestSchema,
   listSharesQuerySchema,
@@ -13,8 +13,9 @@ import {
   shareRecipientViewSchema,
 } from '../../shared/schemas/share'
 import { transferAuditActor } from '../middleware/audit-transfers'
-import type { Env } from '../middleware/platform'
+import { authzActorIdentity, boundWorkspaceOrgId, type Env } from '../middleware/platform'
 import type { Matter, ShareListItem } from '../usecases/ports'
+import { notFound } from '../usecases/ports'
 import {
   createShare,
   downloadShareObject,
@@ -38,6 +39,7 @@ import {
   encodeNextPageToken,
   pageQueryFingerprint,
 } from './page-token'
+import { createRouter } from './router'
 import { cookieName, decodeChildRef, readUserId, viewCookieName } from './share-utils'
 
 function shareUrls(kind: string, token: string): { landing?: string; direct?: string } {
@@ -50,7 +52,7 @@ const cloudBaseUrl = (c: Context<Env>) => c.get('platform').getEnv('ZPAN_CLOUD_U
 // ─── Schemas ─────────────────────────────────────────────────────────────────
 const shareViewSchema = z
   .object({
-    token: z.string(),
+    token: shareTokenSchema,
     kind: z.string(),
     status: z.string(),
     expiresAt: z.string().nullable(),
@@ -71,10 +73,10 @@ const shareViewSchema = z
     views: z.number().int(),
     rootRef: z.string(),
     // creator-only fields
-    id: z.string().optional(),
-    matterId: z.string().optional(),
-    orgId: z.string().optional(),
-    creatorId: z.string().optional(),
+    id: opaqueIdSchema.optional(),
+    matterId: opaqueIdSchema.optional(),
+    orgId: opaqueIdSchema.optional(),
+    creatorId: opaqueIdSchema.optional(),
     createdAt: z.string().optional(),
     recipients: z.array(shareRecipientViewSchema).optional(),
   })
@@ -117,12 +119,12 @@ function toShareViewDTO(dto: ShareViewerDto | ShareCreatorDto): z.infer<typeof s
 
 const shareListItemSchema = z
   .object({
-    id: z.string(),
-    token: z.string(),
+    id: opaqueIdSchema,
+    token: shareTokenSchema,
     kind: z.string(),
-    matterId: z.string(),
-    orgId: z.string(),
-    creatorId: z.string(),
+    matterId: opaqueIdSchema,
+    orgId: opaqueIdSchema,
+    creatorId: opaqueIdSchema,
     expiresAt: z.string().nullable(),
     downloadLimit: z.number().int().nullable(),
     views: z.number().int(),
@@ -150,7 +152,7 @@ const shareObjectsSchema = shareObjectsResponseSchema.openapi('ShareObjects')
 
 const createdShareSchema = z
   .object({
-    token: z.string(),
+    token: shareTokenSchema,
     kind: z.string(),
     urls: z.object({ landing: z.string().optional(), direct: z.string().optional() }),
     expiresAt: z.string().nullable(),
@@ -162,16 +164,16 @@ const createdShareSchema = z
 // `saved` carries full Matter records; serialized inline (the named `Matter`
 // component is owned by the objects router).
 const savedMatterSchema = z.object({
-  id: z.string(),
-  orgId: z.string(),
-  alias: z.string(),
+  id: opaqueIdSchema,
+  orgId: opaqueIdSchema,
+  alias: opaqueTokenSchema,
   name: z.string(),
   type: z.string(),
   size: z.number().int().nullable(),
   dirtype: z.number().int().nullable(),
   parent: z.string(),
   object: z.string(),
-  storageId: z.string(),
+  storageId: opaqueIdSchema,
   status: z.string(),
   trashedAt: z.number().int().nullable(),
   createdAt: z.string(),
@@ -199,14 +201,14 @@ const verifyPasswordSchema = z.object({ password: z.string() })
 
 // ─── PUBLIC SEGMENT ──────────────────────────────────────────────────────────
 const viewShareRoute = authRoute(
-  { access: 'public' },
+  { public: true },
   {
     operationId: 'getShare',
     summary: 'View a share',
     tags: ['Shares'],
     method: 'get',
     path: '/{token}',
-    request: { params: z.object({ token: z.string() }) },
+    request: { params: z.object({ token: shareTokenSchema }) },
     responses: {
       200: jsonContent(shareViewSchema, 'Share'),
       404: errorResponse('Share not found or revoked'),
@@ -216,14 +218,14 @@ const viewShareRoute = authRoute(
 )
 
 const verifyShareRoute = authRoute(
-  { access: 'public' },
+  { public: true },
   {
     operationId: 'verifySharePassword',
     summary: 'Verify a share password',
     tags: ['Shares'],
     method: 'post',
     path: '/{token}/sessions',
-    request: { params: z.object({ token: z.string() }), ...jsonBody(verifyPasswordSchema) },
+    request: { params: z.object({ token: shareTokenSchema }), ...jsonBody(verifyPasswordSchema) },
     responses: {
       200: jsonContent(z.object({ ok: z.literal(true) }), 'Verified'),
       403: errorResponse('Invalid password'),
@@ -233,14 +235,14 @@ const verifyShareRoute = authRoute(
 )
 
 const listShareObjectsRoute = authRoute(
-  { access: 'public' },
+  { public: true },
   {
     operationId: 'listShareObjects',
     summary: 'List objects in a folder share',
     tags: ['Shares'],
     method: 'get',
     path: '/{token}/objects',
-    request: { params: z.object({ token: z.string() }), query: listObjectsQuerySchema },
+    request: { params: z.object({ token: shareTokenSchema }), query: listObjectsQuerySchema },
     responses: {
       200: jsonContent(shareObjectsSchema, 'Share objects'),
       400: errorResponse('Bad request'),
@@ -252,14 +254,14 @@ const listShareObjectsRoute = authRoute(
 )
 
 const readShareReadmeRoute = authRoute(
-  { access: 'public' },
+  { public: true },
   {
     operationId: 'readShareReadme',
     summary: 'Read a shared folder README',
     tags: ['Shares'],
     method: 'get',
     path: '/{token}/readme',
-    request: { params: z.object({ token: z.string() }) },
+    request: { params: z.object({ token: shareTokenSchema }) },
     responses: {
       200: jsonContent(shareReadmeResponseSchema, 'README.md content'),
       400: errorResponse('README.md is not valid UTF-8'),
@@ -271,13 +273,14 @@ const readShareReadmeRoute = authRoute(
   },
 )
 
-const pub = new OpenAPIHono<Env>()
+const pub = createRouter()
 
 // GET /{token}/objects/{ref} resolves a download to a 302 redirect (or a presigned
 // URL when ?downloadUrl=1). It is a redirect endpoint, not a JSON resource, so it
 // stays a plain route, excluded from the OpenAPI document.
 pub.get('/:token/objects/:ref', async (c) => {
   const token = c.req.param('token')
+  if (!shareTokenSchema.safeParse(token).success) throw notFound()
   const ref = c.req.param('ref')
   const returnUrl = c.req.query('downloadUrl') === '1'
   const viewerId = await readUserId(c)
@@ -409,11 +412,7 @@ export const publicShares = pub
 
 // ─── AUTHED SEGMENT ─────────────────────────────────────────────────────────
 const listSharesRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.SHARES_READ],
-    minTeamRole: 'viewer',
-  },
+  { scopes: [AuthorizationScope.SHARES_READ], minTeamRole: 'viewer' },
   {
     operationId: 'listShares',
     summary: 'List my shares',
@@ -426,11 +425,7 @@ const listSharesRoute = authRoute(
 )
 
 const createShareRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.SHARES_CREATE],
-    minTeamRole: 'editor',
-  },
+  { scopes: [AuthorizationScope.SHARES_CREATE], minTeamRole: 'editor' },
   {
     operationId: 'createShare',
     summary: 'Create a share',
@@ -447,11 +442,7 @@ const createShareRoute = authRoute(
 )
 
 const revokeShareRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.SHARES_DELETE],
-    minTeamRole: 'editor',
-  },
+  { scopes: [AuthorizationScope.SHARES_DELETE], minTeamRole: 'editor' },
   {
     operationId: 'revokeShare',
     summary: 'Revoke a share',
@@ -459,7 +450,7 @@ const revokeShareRoute = authRoute(
     method: 'put',
     path: '/{token}/status',
     request: {
-      params: z.object({ token: z.string() }),
+      params: z.object({ token: shareTokenSchema }),
       ...jsonBody(z.object({ status: z.literal('revoked') })),
     },
     responses: {
@@ -473,11 +464,7 @@ const revokeShareRoute = authRoute(
 const sharePrivacySchema = z.object({ private: z.boolean() }).openapi('SharePrivacy')
 
 const putSharePrivacyRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.SHARES_CREATE],
-    minTeamRole: 'editor',
-  },
+  { scopes: [AuthorizationScope.SHARES_CREATE], minTeamRole: 'editor' },
   {
     operationId: 'putSharePrivacy',
     summary: 'Set whether a share is hidden from the owner public profile',
@@ -485,7 +472,7 @@ const putSharePrivacyRoute = authRoute(
     method: 'put',
     path: '/{token}/privacy',
     request: {
-      params: z.object({ token: z.string() }),
+      params: z.object({ token: shareTokenSchema }),
       ...jsonBody(sharePrivacySchema),
     },
     responses: {
@@ -498,31 +485,28 @@ const putSharePrivacyRoute = authRoute(
 )
 
 const saveShareRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.OBJECTS_CREATE],
-    minTeamRole: 'editor',
-  },
+  { scopes: [AuthorizationScope.OBJECTS_CREATE], minTeamRole: 'editor' },
   {
     operationId: 'saveShare',
     summary: 'Save a share to my drive',
     tags: ['Shares'],
     method: 'post',
     path: '/{token}/objects',
-    request: { params: z.object({ token: z.string() }), ...jsonBody(saveShareRequestSchema) },
+    request: { params: z.object({ token: shareTokenSchema }), ...jsonBody(saveShareRequestSchema) },
     responses: {
       201: jsonContent(saveShareResultSchema, 'Saved'),
       400: errorResponse('Bad request'),
       401: errorResponse('Authentication required'),
       403: errorResponse('Forbidden'),
       404: errorResponse('Share not found'),
+      409: errorResponse('The destination folder does not exist (PARENT_FOLDER_NOT_FOUND)'),
       410: errorResponse('Share target deleted'),
       422: errorResponse('Quota exceeded'),
     },
   },
 )
 
-const authedApp = new OpenAPIHono<Env>()
+const authedApp = createRouter()
 
 export const authedShares = authedApp
   .openapi(listSharesRoute, async (c) => {
@@ -538,7 +522,7 @@ export const authedShares = authedApp
       box,
       pageSize,
       status,
-      fixedOrgId: c.get('authzContext').fixedOrgId,
+      boundOrgId: boundWorkspaceOrgId(c.get('authzContext')),
       after,
     })
     return c.json(
@@ -577,7 +561,7 @@ export const authedShares = authedApp
     const out = await setSharePrivacy(c.get('deps'), {
       token: c.req.valid('param').token,
       userId: c.get('userId')!,
-      fixedOrgId: c.get('authzContext').fixedOrgId,
+      boundOrgId: boundWorkspaceOrgId(c.get('authzContext')),
       private: c.req.valid('json').private,
     })
     if (out.ok) return c.json({ private: out.private }, 200)
@@ -587,7 +571,7 @@ export const authedShares = authedApp
     const out = await revokeShare(c.get('deps'), {
       token: c.req.valid('param').token,
       userId: c.get('userId')!,
-      fixedOrgId: c.get('authzContext').fixedOrgId,
+      boundOrgId: boundWorkspaceOrgId(c.get('authzContext')),
     })
     if (out.ok) return c.json(toShareViewDTO(out.dto), 200)
     throw out.error
@@ -595,13 +579,16 @@ export const authedShares = authedApp
   .openapi(saveShareRoute, async (c) => {
     const token = c.req.valid('param').token
     const { targetOrgId, targetParent } = c.req.valid('json')
+    const createdBy = authzActorIdentity(c.get('authzContext'))
+    if (!createdBy) throw new Error('authenticated_actor_missing')
     const out = await saveShare(c.get('deps'), {
       token,
       currentUserId: c.get('userId')!,
       targetOrgId,
-      fixedTargetOrgId: c.get('authzContext').fixedOrgId,
+      boundTargetOrgId: boundWorkspaceOrgId(c.get('authzContext')),
       targetParent,
       accessCookie: getCookie(c, cookieName(token)),
+      createdBy,
     })
     if (out.ok) return c.json({ saved: out.result.saved.map(toSavedMatterDTO), skipped: out.result.skipped }, 201)
     throw out.error

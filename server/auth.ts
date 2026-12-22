@@ -9,6 +9,7 @@ import {
   bearer,
   captcha,
   deviceAuthorization,
+  jwt,
   lastLoginMethod,
   openAPI,
   organization,
@@ -17,19 +18,28 @@ import {
 import { genericOAuth } from 'better-auth/plugins/generic-oauth'
 import { adminAc, memberAc, ownerAc } from 'better-auth/plugins/organization/access'
 import { count, eq, like } from 'drizzle-orm'
-import { customAlphabet, nanoid } from 'nanoid'
+import { customAlphabet } from 'nanoid'
 import {
   API_KEY_TEMPLATES,
   ApiKeyTemplate,
   apiKeyMetadata,
   IHOST_API_KEY_PERMISSIONS,
   REMOTE_DOWNLOAD_API_KEY_PERMISSIONS,
+  STREMTHRU_API_KEY_PERMISSIONS,
   WEBDAV_API_KEY_PERMISSIONS,
   WEBDAV_API_KEY_RATE_LIMIT_MAX_REQUESTS,
   WEBDAV_API_KEY_RATE_LIMIT_WINDOW_MS,
   WEBDAV_RATE_LIMITER_BINDING,
 } from '../shared/api-key-templates'
 import { DEFAULT_ORG_QUOTA, DEFAULT_ORG_TRAFFIC_QUOTA, SignupMode } from '../shared/constants'
+import { BASE62_PATTERN, generateId, generateToken } from '../shared/ids'
+import {
+  JWT_BEARER_GRANT_TYPE,
+  OAUTH_SCOPES,
+  OAUTH_STANDARD_SCOPES,
+  oauthApiAudience,
+  TOKEN_EXCHANGE_GRANT_TYPE,
+} from '../shared/oauth'
 import {
   BUILTIN_PROVIDER_IDS,
   OAUTH_PROVIDER_KEY_PATTERN,
@@ -39,21 +49,28 @@ import {
 } from '../shared/oauth-providers'
 import { generateUserOrgSlug, isPersonalOrgLike } from '../shared/org-slugs'
 import { createEmailGateway } from './adapters/gateways/email'
-import { createAgentOAuthGateway } from './adapters/repos/agent-oauth'
-import { deleteApiKeysScopedToOrganization } from './adapters/repos/api-key-scopes'
+import { deleteApiKeysScopedToOrganization, normalizeLegacyApiKeysForUser } from './adapters/repos/api-key-scopes'
 import { createAuditRepo } from './adapters/repos/audit'
+import { createDeletedOrganizationRepo } from './adapters/repos/deleted-organization'
 import { createDownloadTokenGateway } from './adapters/repos/download-tokens'
 import { createDownloaderBootstrapCredentialRepo } from './adapters/repos/downloader-bootstrap'
 import { createInviteRepo } from './adapters/repos/invite'
 import { createLicenseBindingRepo } from './adapters/repos/license-binding'
 import { createMemberCountRepo } from './adapters/repos/member-count'
 import { createNotificationRepo } from './adapters/repos/notification'
+import { createOAuthGateway } from './adapters/repos/oauth'
 import { createOrgRepo } from './adapters/repos/org'
 import { createSiteInvitationRepo } from './adapters/repos/site-invitations'
 import { initialStorageUsageProjectionQueries } from './adapters/repos/storage-usage-breakdown'
 import { createSystemOptionsRepo } from './adapters/repos/system-options'
 import { recordUserActivity } from './adapters/repos/user-activity'
-import { createAgentOAuthProviderOptions } from './auth/agent-oauth-provider'
+import { createBetterAuthLogSink, createJwksDecryptMonitor } from './auth/jwks-decrypt-monitor'
+import { handleOAuthClientRegistrationManagement } from './auth/oauth-client-registration-management'
+import { oauthPushedAuthorizationRequests } from './auth/oauth-par'
+import { createOAuthProviderOptions } from './auth/oauth-provider'
+import { withApiAuthorizationDefaults, withWorkspaceConsent } from './auth/oauth-request-defaults'
+import type { AuthSecretConfig } from './auth-secrets'
+import { createDeps } from './composition'
 import * as authSchema from './db/auth-schema'
 import { orgQuotaEntitlements, orgQuotas, systemOptions } from './db/schema'
 import { executeWriteTransaction } from './db/transaction'
@@ -66,10 +83,13 @@ import {
 } from './domain/legacy-downloader-bootstrap'
 import { currentTrafficPeriod } from './domain/quota'
 import { recordAuditEffect } from './lib/audit'
+import { escapeHtml } from './lib/html'
 import { isLocalNetworkOrigin } from './lib/local-origin'
 import { hashPassword, verifyPassword as verifyPasswordHash } from './lib/password'
 import { createDbProxy, createPlatformProxy } from './platform/context'
 import type { Database, Platform } from './platform/interface'
+import { purgeDeletedOrganization } from './usecases/organization-purge'
+import type { StoredObjectRef } from './usecases/ports'
 import { loadCaptchaConfig } from './usecases/site/captcha'
 import { checkTeamLimit, getEffectiveSignupMode } from './usecases/site/licensing'
 
@@ -87,9 +107,105 @@ async function authVerifyPassword({ hash, password }: { hash: string; password: 
   return verifyPasswordHash(hash, password)
 }
 
+interface AuthPasswordProvider {
+  hash(password: string): Promise<string>
+  verify(input: { hash: string; password: string }): Promise<boolean>
+}
+
+const productionPasswordProvider: AuthPasswordProvider = {
+  hash: authHashPassword,
+  verify: authVerifyPassword,
+}
+
+function generateApiKey({ length, prefix }: { length: number; prefix: string | undefined }): string {
+  if (prefix && !BASE62_PATTERN.test(prefix)) {
+    throw new APIError('BAD_REQUEST', { message: 'API key prefixes must contain only ASCII letters and digits' })
+  }
+  return `${prefix ?? ''}${generateToken(length)}`
+}
+
 interface ProviderConfigs {
   oidc: OAuthProviderConfig[]
   builtin: Array<{ providerId: string; clientId: string; clientSecret: string }>
+}
+
+const EXTERNAL_RESOURCE_GRANTS = new Set([
+  'authorization_code',
+  'refresh_token',
+  JWT_BEARER_GRANT_TYPE,
+  TOKEN_EXCHANGE_GRANT_TYPE,
+])
+
+function isExternalResourceClientRegistration(body: Record<string, unknown>): boolean {
+  const grants = Array.isArray(body.grant_types) ? body.grant_types : []
+  const responses = Array.isArray(body.response_types) ? body.response_types : []
+  return (
+    body.token_endpoint_auth_method === 'client_secret_basic' &&
+    typeof body.jwks_uri === 'string' &&
+    Array.isArray(body.redirect_uris) &&
+    body.redirect_uris.length > 0 &&
+    grants.length === EXTERNAL_RESOURCE_GRANTS.size &&
+    grants.every((grant) => typeof grant === 'string' && EXTERNAL_RESOURCE_GRANTS.has(grant)) &&
+    responses.length === 1 &&
+    responses[0] === 'code'
+  )
+}
+
+async function dynamicRegistrationOrigins(request: Request): Promise<string[]> {
+  if (!new URL(request.url).pathname.endsWith('/oauth2/register') || request.method !== 'POST') return []
+  let body: Record<string, unknown>
+  try {
+    body = (await request.clone().json()) as Record<string, unknown>
+  } catch {
+    return []
+  }
+  if (!isExternalResourceClientRegistration(body)) return []
+  const redirectUris = body.redirect_uris as string[]
+  const jwksUri = body.jwks_uri as string
+  try {
+    const origins = new Set(redirectUris.map((uri) => new URL(uri).origin))
+    const jwksOrigin = new URL(jwksUri).origin
+    if (origins.size !== 1 || !origins.has(jwksOrigin)) return []
+    return [jwksOrigin]
+  } catch {
+    return []
+  }
+}
+
+export function officialWorkersPreviewOrigin(
+  baseURL: string | undefined,
+  candidate: string | null | undefined,
+): string | null {
+  if (!baseURL || !candidate) return null
+  try {
+    const configured = new URL(baseURL)
+    const preview = new URL(candidate)
+    if (configured.protocol !== 'https:' || preview.protocol !== 'https:') return null
+
+    const configuredLabels = configured.hostname.toLowerCase().split('.')
+    const previewLabels = preview.hostname.toLowerCase().split('.')
+    if (
+      configuredLabels.length !== 4 ||
+      previewLabels.length !== 4 ||
+      configuredLabels[2] !== 'workers' ||
+      configuredLabels[3] !== 'dev' ||
+      previewLabels[2] !== 'workers' ||
+      previewLabels[3] !== 'dev' ||
+      configuredLabels[1] !== previewLabels[1]
+    ) {
+      return null
+    }
+
+    const configuredWorker = configuredLabels[0]
+    const workerName = configuredWorker.endsWith('-staging')
+      ? configuredWorker.slice(0, -'-staging'.length)
+      : configuredWorker.replace(/^[0-9a-f]{8}-/, '')
+    const previewWorker = previewLabels[0]
+    if (!workerName || (previewWorker !== workerName && !previewWorker.endsWith(`-${workerName}`))) return null
+    return preview.origin
+  } catch {
+    return null
+  }
 }
 
 // One query loads every oauth_provider_* row. Configs are snapshotted at auth
@@ -229,6 +345,12 @@ async function recordOrganizationAuthAudit(
   )
 }
 
+/** The scopes a dynamic registration asked for, or the sign-in defaults when it asked for none. */
+function registeredClientScopes(body: Record<string, unknown> | undefined): string[] {
+  const requested = typeof body?.scope === 'string' ? body.scope.split(/\s+/).filter(Boolean) : []
+  return requested.length > 0 ? [...new Set(requested)] : [...OAUTH_STANDARD_SCOPES]
+}
+
 function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
 }
@@ -287,12 +409,13 @@ function buildInvitationEmailHtml(data: {
   inviter: { user: { name: string; email: string } }
   id: string
 }): string {
-  const orgName = data.organization.name
-  const inviterName = data.inviter.user.name || data.inviter.user.email
-  const acceptUrl = `/api/auth/organization/accept-invitation/${data.id}`
+  const orgName = escapeHtml(data.organization.name)
+  const inviterName = escapeHtml(data.inviter.user.name || data.inviter.user.email)
+  const role = escapeHtml(data.role)
+  const acceptUrl = escapeHtml(`/api/auth/organization/accept-invitation/${data.id}`)
   return `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px">
 <h2 style="margin:0 0 16px">You've been invited to join ${orgName}</h2>
-<p style="color:#555;line-height:1.5">${inviterName} has invited you to join <strong>${orgName}</strong> as <strong>${data.role}</strong>.</p>
+<p style="color:#555;line-height:1.5">${inviterName} has invited you to join <strong>${orgName}</strong> as <strong>${role}</strong>.</p>
 <a href="${acceptUrl}" style="display:inline-block;margin:24px 0;padding:12px 24px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-weight:600">Accept Invitation</a>
 <p style="color:#999;font-size:13px">If you did not expect this invitation, you can safely ignore this email.</p>
 </div>`
@@ -324,11 +447,16 @@ function buildResetPasswordEmailHtml(url: string): string {
 
 export async function createAuth(
   initialSource: Database | Platform,
-  secret: string,
+  secretConfig: string | AuthSecretConfig,
   baseURL?: string,
   trustedOrigins?: string[],
   backgroundTaskHandler?: (promise: Promise<unknown>) => void,
+  passwordProvider: AuthPasswordProvider = productionPasswordProvider,
 ) {
+  // Only an object carries versioned secrets. Anything else is the legacy single
+  // secret (CF tests pass an unset env value straight through).
+  const { secret, secrets }: AuthSecretConfig =
+    typeof secretConfig === 'object' && secretConfig !== null ? secretConfig : { secret: secretConfig }
   const isPlatform = 'db' in initialSource
   const rawPlatform = isPlatform ? initialSource : null
   const rawDb = isPlatform ? initialSource.db : initialSource
@@ -347,23 +475,53 @@ export async function createAuth(
   const systemOptionsRepo = createSystemOptionsRepo(db)
   const email = createEmailGateway(systemOptionsRepo)
   const providerConfigs = await loadProviderConfigs(rawDb)
-  const agentOAuth = createAgentOAuthGateway()
-  await agentOAuth.ensureSystemClient(db)
+  const resourceAudience = baseURL ? oauthApiAudience(baseURL) : undefined
+  const oauthClients = createOAuthGateway()
+  const oauthProviderOptions = createOAuthProviderOptions({ db, resourceAudience })
   const usesNativeWebDavRateLimit = Boolean(authPlatform.getBinding(WEBDAV_RATE_LIMITER_BINDING))
+  const imageObjectsOfDeletingOrgs = new Map<string, StoredObjectRef[]>()
+  // Observe-only: logs which stored JWKS row the deployed secrets cannot
+  // decrypt, once per isolate, without changing the failing response.
+  const jwksDecryptMonitor = createJwksDecryptMonitor({
+    secrets: { secret, ...(secrets ? { secrets } : {}) },
+    runInBackground: backgroundTaskHandler,
+    listKeys: () =>
+      db
+        .select({
+          id: authSchema.jwks.id,
+          alg: authSchema.jwks.alg,
+          privateKey: authSchema.jwks.privateKey,
+          expiresAt: authSchema.jwks.expiresAt,
+        })
+        .from(authSchema.jwks),
+  })
   const authOptions = {
     database: drizzleAdapter(db, { provider: 'sqlite', schema: authSchema }),
+    // `secret` stays the legacy key so payloads written before versioning still
+    // decrypt; `secrets` (when configured) encrypts with the current version.
     secret,
+    ...(secrets ? { secrets } : {}),
     baseURL,
+    basePath: '/api/auth',
+    logger: { log: createBetterAuthLogSink(jwksDecryptMonitor) },
     // Function form: better-auth merges the result with baseURL per request.
     // Loopback/LAN origins are trusted automatically so self-hosted users can
     // log in via 127.0.0.1 or a LAN IP without configuring TRUSTED_ORIGINS.
-    trustedOrigins: (request?: Request) => {
+    trustedOrigins: async (request?: Request) => {
       const origin = request?.headers.get('origin')
       const list = trustedOrigins ?? []
-      return origin && isLocalNetworkOrigin(origin) ? [...list, origin] : list
+      const registrationOrigins = request ? await dynamicRegistrationOrigins(request) : []
+      const previewOrigin = officialWorkersPreviewOrigin(baseURL, origin)
+      return [
+        ...list,
+        ...(origin && isLocalNetworkOrigin(origin) ? [origin] : []),
+        ...(previewOrigin ? [previewOrigin] : []),
+        ...registrationOrigins,
+      ]
     },
     advanced: {
       cookiePrefix: 'zp',
+      database: { generateId: () => generateId() },
       // Explicitly enable the origin check (production default). Without this,
       // better-auth silently disables it under NODE_ENV=test, so tests would
       // never exercise the real CSRF/origin behavior.
@@ -378,8 +536,8 @@ export async function createAuth(
     emailAndPassword: {
       enabled: true,
       password: {
-        hash: authHashPassword,
-        verify: authVerifyPassword,
+        hash: passwordProvider.hash,
+        verify: passwordProvider.verify,
       },
       sendResetPassword: async ({ user, url }) => {
         if (!(await email.isConfigured(authPlatform))) return
@@ -415,6 +573,11 @@ export async function createAuth(
         if (ctx.path === '/delete-user') {
           throw new APIError('FORBIDDEN', { message: 'Self-service account deletion is not available' })
         }
+        if (ctx.path === '/api-key/list') {
+          const session = await getSessionFromCtx(ctx)
+          if (session?.user.id) await normalizeLegacyApiKeysForUser(db, session.user.id)
+          return
+        }
         if (ctx.path === '/device/code') {
           const body = ctx.body as Record<string, unknown> | undefined
           if (body?.client_id !== LEGACY_DOWNLOADER_CLIENT_ID) {
@@ -428,20 +591,56 @@ export async function createAuth(
           }
           return
         }
+        if (ctx.path === '/oauth2/authorize') {
+          const fromBody = ctx.method === 'POST' && ctx.body && typeof ctx.body === 'object'
+          const params = (fromBody ? ctx.body : ctx.query) as Record<string, unknown> | undefined
+          if (!params) return
+          const clientId = typeof params.client_id === 'string' ? params.client_id : null
+          const client = clientId ? await oauthClients.findClient(db, clientId) : null
+          // Better Auth fills a missing scope with the client's registered scopes, so judge the request by those.
+          const scoped = params.scope === undefined && client ? { ...params, scope: client.scopes.join(' ') } : params
+          const { params: resolved, consentRequired } = withWorkspaceConsent(
+            withApiAuthorizationDefaults(scoped, resourceAudience),
+            client?.grantTypes,
+          )
+          const redirectUri = typeof params.redirect_uri === 'string' ? params.redirect_uri : null
+          if (consentRequired) {
+            if (!redirectUri || !client?.redirectUris.includes(redirectUri)) {
+              throw new APIError('BAD_REQUEST', {
+                error: 'consent_required',
+                error_description: 'This application must show the consent page',
+              })
+            }
+            const callback = new URL(redirectUri)
+            callback.searchParams.set('error', 'consent_required')
+            callback.searchParams.set('error_description', 'This application must show the consent page')
+            if (typeof params.state === 'string') callback.searchParams.set('state', params.state)
+            callback.searchParams.set('iss', ctx.context.baseURL)
+            throw ctx.redirect(callback.toString())
+          }
+          return { context: fromBody ? { body: resolved } : { query: resolved } }
+        }
         if (ctx.path === '/oauth2/consent') {
           const body = ctx.body as Record<string, unknown> | undefined
           if (body?.scope !== undefined) {
             throw new APIError('BAD_REQUEST', {
               error: 'invalid_request',
-              error_description: 'Partial Agent OAuth consent is not supported',
+              error_description: 'Partial OAuth consent is not supported',
             })
+          }
+          return
+        }
+        if (ctx.path === '/oauth2/register') {
+          const body = ctx.body as Record<string, unknown> | undefined
+          if (body && isExternalResourceClientRegistration(body)) {
+            body.scope = OAUTH_SCOPES.join(' ')
           }
           return
         }
         if (ctx.path === '/oauth2/update-consent' || ctx.path === '/oauth2/delete-consent') {
           throw new APIError('FORBIDDEN', {
             error: 'invalid_request',
-            error_description: 'Manage Agent OAuth grants from the Agent Access API',
+            error_description: 'Manage OAuth grants from the OAuth grants API',
           })
         }
         if (ctx.path !== '/api-key/create') return
@@ -450,10 +649,6 @@ export async function createAuth(
         if (!body) return
         const configId = body.configId
         if (typeof configId !== 'string' || !API_KEY_TEMPLATES.includes(configId as ApiKeyTemplate)) return
-        if (configId === ApiKeyTemplate.AGENT) {
-          throw new APIError('BAD_REQUEST', { message: 'Create Agent API keys from the Agent Access API' })
-        }
-
         const session = await getSessionFromCtx(ctx)
         const userId = session?.user.id ?? (typeof body?.userId === 'string' ? body.userId : null)
         if (!userId) throw new APIError('UNAUTHORIZED', { message: 'Unauthorized' })
@@ -483,6 +678,19 @@ export async function createAuth(
       // failed, so it skips anything that returned an APIError.
       after: createAuthMiddleware(async (ctx) => {
         if (ctx.context.returned instanceof APIError) return
+        if (ctx.path === '/oauth2/register') {
+          // Better Auth stores every dynamic client with all allowed scopes; keep only what it registered for.
+          const returned = recordValue(ctx.context.returned)
+          const clientId = stringValue(returned?.client_id)
+          if (!returned || !clientId) return
+          const scopes = registeredClientScopes(ctx.body as Record<string, unknown> | undefined)
+          await db
+            .update(authSchema.oauthClient)
+            .set({ scopes: JSON.stringify(scopes) })
+            .where(eq(authSchema.oauthClient.clientId, clientId))
+          returned.scope = scopes.join(' ')
+          return
+        }
         if (ctx.path === '/device/token') {
           const accessToken = returnedAccessToken(ctx.context.returned)
           const returned = recordValue(ctx.context.returned)
@@ -548,10 +756,11 @@ export async function createAuth(
     },
     plugins: [
       admin(),
-      // Self-documents every better-auth endpoint (incl. the device-authorization
-      // flow) at GET /api/auth/reference (Scalar UI) and
-      // /api/auth/open-api/generate-schema. Replaces the old hand-written device
-      // route stubs; our own routes live in the global doc at /api/openapi.json.
+      // Self-documents Better Auth's complete runtime surface at
+      // GET /api/auth/reference (Scalar UI) and
+      // /api/auth/open-api/generate-schema. The global product contract at
+      // /api/openapi.json admits only explicitly registered path/methods
+      // (currently the Downloader Device Flow protocol).
       openAPI(),
       organization({
         roles: {
@@ -565,18 +774,22 @@ export async function createAuth(
           if (!(await email.isConfigured(authPlatform))) return
           await email.send(authPlatform, {
             to: data.email,
-            subject: `You've been invited to join ${data.organization.name} - ZPan`,
+            subject: "You've been invited to join a ZPan organization",
             html: buildInvitationEmailHtml(data),
           })
         },
         organizationHooks: {
-          beforeCreateOrganization: async ({ user }) => {
+          beforeCreateOrganization: async ({ organization, user }) => {
             const {
               allowed,
               count: current_count,
               limit,
             } = await checkTeamLimit(
-              { memberCount: createMemberCountRepo(db), licenseBinding: createLicenseBindingRepo(db) },
+              {
+                memberCount: createMemberCountRepo(db),
+                licenseCloudBaseUrl: authPlatform.getEnv('ZPAN_CLOUD_URL'),
+                licenseBinding: createLicenseBindingRepo(db),
+              },
               user.id,
             )
             if (!allowed) {
@@ -589,13 +802,36 @@ export async function createAuth(
                 limit,
               })
             }
+            return { data: { ...organization, id: generateId() } }
           },
+          beforeAddMember: async ({ member }) => ({ data: { ...member, id: generateId() } }),
+          beforeCreateInvitation: async ({ invitation }) => ({ data: { ...invitation, id: generateId() } }),
           afterCreateOrganization: async ({ organization }) => {
             const isTeam = !isPersonalOrgLike(organization)
             await createOrgQuota(db, organization.id, new Date(), isTeam)
           },
+          // Image hostings are removed with the organization by foreign key, so
+          // their objects are read first and released by the purge after it.
+          beforeDeleteOrganization: async ({ organization }) => {
+            imageObjectsOfDeletingOrgs.set(
+              organization.id,
+              await createDeletedOrganizationRepo(db).listImageHostingObjects(organization.id),
+            )
+          },
           afterDeleteOrganization: async ({ organization }) => {
             await deleteApiKeysScopedToOrganization(db, organization.id)
+            const imageObjects = imageObjectsOfDeletingOrgs.get(organization.id) ?? []
+            imageObjectsOfDeletingOrgs.delete(organization.id)
+            // Purging a large space outlasts the request; the daily trash sweep
+            // finishes a purge the background task did not.
+            const purge = purgeDeletedOrganization(createDeps(authPlatform), organization.id, imageObjects).catch(
+              (error: unknown) => {
+                console.error(
+                  `org.purge.error org=${organization.id} code=${error instanceof Error ? error.message : String(error)}`,
+                )
+              },
+            )
+            if (backgroundTaskHandler) backgroundTaskHandler(purge)
           },
           afterAcceptInvitation: async ({ user, organization }) => {
             await createNotificationRepo(db).create({
@@ -630,10 +866,15 @@ export async function createAuth(
         verificationUri: '/device',
         validateClient: async (clientId) => clientId === LEGACY_DOWNLOADER_CLIENT_ID,
       }),
-      oauthProvider(createAgentOAuthProviderOptions({ db, agentOAuth })),
+      // OAuth clients obtain tokens from /oauth2/token. Signing another JWT on
+      // every session read is unused work and couples login to the JWKS secret.
+      jwt({ disableSettingJwtHeader: true }),
+      oauthPushedAuthorizationRequests(oauthProviderOptions, resourceAudience),
+      oauthProvider(oauthProviderOptions),
       apiKey([
         {
           configId: ApiKeyTemplate.IHOST,
+          customKeyGenerator: generateApiKey,
           references: 'user',
           enableMetadata: true,
           rateLimit: {
@@ -647,6 +888,7 @@ export async function createAuth(
         },
         {
           configId: ApiKeyTemplate.WEBDAV,
+          customKeyGenerator: generateApiKey,
           references: 'user',
           enableMetadata: true,
           // Cloudflare's native limiter remains the authoritative synchronous
@@ -666,6 +908,7 @@ export async function createAuth(
         },
         {
           configId: ApiKeyTemplate.REMOTE_DOWNLOAD,
+          customKeyGenerator: generateApiKey,
           references: 'user',
           enableMetadata: true,
           rateLimit: {
@@ -678,16 +921,19 @@ export async function createAuth(
           },
         },
         {
-          configId: ApiKeyTemplate.AGENT,
+          configId: ApiKeyTemplate.STREMTHRU,
+          customKeyGenerator: generateApiKey,
           references: 'user',
           enableMetadata: true,
+          // Addons check up to 500 hashes per request and call again for every
+          // title a viewer opens.
           rateLimit: {
             enabled: true,
             timeWindow: 60_000,
             maxRequests: 600,
           },
           permissions: {
-            defaultPermissions: {},
+            defaultPermissions: STREMTHRU_API_KEY_PERMISSIONS,
           },
         },
       ]),
@@ -702,27 +948,28 @@ export async function createAuth(
             if (!firstUser) {
               const mode = await getEffectiveSignupMode({
                 systemOptions: createSystemOptionsRepo(db),
+                licenseCloudBaseUrl: authPlatform.getEnv('ZPAN_CLOUD_URL'),
                 licenseBinding: createLicenseBindingRepo(db),
               })
               const email = String(user.email ?? '')
               const siteInvitationToken = (context?.body as { siteInvitationToken?: string })?.siteInvitationToken
               if (mode === SignupMode.CLOSED) {
                 if (!siteInvitationToken) {
-                  throw new Error('An invitation is required to register')
+                  throw new APIError('UNPROCESSABLE_ENTITY', { message: 'An invitation is required to register' })
                 }
                 const validation = await createSiteInvitationRepo(db).validateSiteInvitation(siteInvitationToken, email)
                 if (!validation.valid) {
-                  throw new Error(validation.error ?? 'Invalid invitation')
+                  throw new APIError('UNPROCESSABLE_ENTITY', { message: validation.error ?? 'Invalid invitation' })
                 }
               }
               if (mode === SignupMode.INVITE_ONLY) {
                 const inviteCode = (context?.body as { inviteCode?: string })?.inviteCode
                 if (!inviteCode) {
-                  throw new Error('An invite code is required to register')
+                  throw new APIError('UNPROCESSABLE_ENTITY', { message: 'An invite code is required to register' })
                 }
                 const validation = await createInviteRepo(db).validate(inviteCode)
                 if (!validation.valid) {
-                  throw new Error(validation.error ?? 'Invalid invite code')
+                  throw new APIError('UNPROCESSABLE_ENTITY', { message: validation.error ?? 'Invalid invite code' })
                 }
               }
             }
@@ -748,6 +995,7 @@ export async function createAuth(
             // Redeem invite code after user is created (user.id is now available)
             const mode = await getEffectiveSignupMode({
               systemOptions: createSystemOptionsRepo(db),
+              licenseCloudBaseUrl: authPlatform.getEnv('ZPAN_CLOUD_URL'),
               licenseBinding: createLicenseBindingRepo(db),
             })
             if (mode === SignupMode.INVITE_ONLY) {
@@ -865,15 +1113,17 @@ export async function createAuth(
   const defaultAuth = await createAuthInstance(false)
   let verificationAuth: typeof defaultAuth | null = null
   const dynamicHandler = async (request: Request): Promise<Response> => {
-    if (!usesEmailVerificationPolicy(request)) return defaultAuth.handler(request)
+    const handle = (auth: typeof defaultAuth) =>
+      handleOAuthClientRegistrationManagement(request, db, (managedRequest) => auth.handler(managedRequest), baseURL)
+    if (!usesEmailVerificationPolicy(request)) return handle(defaultAuth)
 
     const required = isEmailVerificationRequired(
       await systemOptionsRepo.getValue(EMAIL_VERIFICATION_REQUIRED_OPTION_KEY),
     )
-    if (!required) return defaultAuth.handler(request)
+    if (!required) return handle(defaultAuth)
 
     verificationAuth ??= await createAuthInstance(true)
-    return verificationAuth.handler(request)
+    return handle(verificationAuth)
   }
 
   return new Proxy(defaultAuth, {
@@ -930,7 +1180,7 @@ async function createPersonalOrg(
   db: Database,
   user: { id: string; name: string; username?: string | null },
 ): Promise<string> {
-  const orgId = nanoid()
+  const orgId = generateId()
   const now = new Date()
   const displayName = user.name || user.username
   const orgName = displayName ? `${displayName}'s Space` : 'Personal Space'
@@ -946,7 +1196,7 @@ async function createPersonalOrg(
       createdAt: now,
     }),
     db.insert(authSchema.member).values({
-      id: nanoid(),
+      id: generateId(),
       organizationId: orgId,
       userId: user.id,
       role: 'owner',
@@ -976,7 +1226,7 @@ async function findPersonalOrgFromExistingSession(db: Database, userId: string):
 
 async function createOrgQuotaValues(_db: Database, orgId: string, now: Date): Promise<typeof orgQuotas.$inferInsert> {
   return {
-    id: nanoid(),
+    id: generateId(),
     orgId,
     quota: 0,
     used: 0,
@@ -1034,7 +1284,7 @@ function freePlanEntitlementValue(
   settingKey: string,
 ): typeof orgQuotaEntitlements.$inferInsert {
   return {
-    id: nanoid(),
+    id: generateId(),
     orgId,
     resourceType,
     entitlementType: 'plan',

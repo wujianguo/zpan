@@ -1,7 +1,6 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
-import { pageQuerySchema, pageSchema } from '@shared/schemas'
-import { requireAdmin, requireAuth } from '../middleware/auth'
-import type { Env } from '../middleware/platform'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
+import { cursorPageQuerySchema, cursorPageSchema, opaqueIdSchema, opaqueTokenSchema, pageSchema } from '@shared/schemas'
 import {
   type AuditEventWithUser,
   badRequest,
@@ -9,11 +8,10 @@ import {
   expired,
   forbidden,
   type InviteLinkInfo,
-  internalError,
-  noStorage,
+  imageUploadError,
   notFound,
   type PendingInvitation,
-  payloadTooLarge,
+  textMessage,
   unsupportedMediaType,
 } from '../usecases/ports'
 import {
@@ -38,6 +36,13 @@ import {
   toQuotaEntitlementDTO,
 } from './entitlements'
 import { authRoute, errorResponse, jsonBody, jsonContent } from './openapi'
+import {
+  createdAtIdCursorCodec,
+  decodeOptionalPageToken,
+  encodeNextPageToken,
+  pageQueryFingerprint,
+} from './page-token'
+import { createRouter } from './router'
 
 const inviteLinkInfoSchema = z
   .object({
@@ -52,11 +57,13 @@ function toInviteLinkInfoDTO(i: InviteLinkInfo): z.infer<typeof inviteLinkInfoSc
   return { ...i, expiresAt: i.expiresAt ? i.expiresAt.toISOString() : null }
 }
 
-const inviteLinkCreatedSchema = z.object({ token: z.string(), expiresAt: z.string() }).openapi('TeamInviteLinkCreated')
+const inviteLinkCreatedSchema = z
+  .object({ token: opaqueTokenSchema, expiresAt: z.string() })
+  .openapi('TeamInviteLinkCreated')
 
 const pendingInvitationSchema = z
   .object({
-    id: z.string(),
+    id: opaqueIdSchema,
     email: z.string(),
     role: z.string(),
     expiresAt: z.string().nullable(),
@@ -72,18 +79,20 @@ const pendingInvitationListSchema = pageSchema(pendingInvitationSchema, 'TeamInv
 
 const activityEventSchema = z
   .object({
-    id: z.string(),
-    orgId: z.string(),
-    userId: z.string().nullable(),
-    actorType: z.enum(['user', 'api_key', 'agent_oauth', 'agent', 'anonymous', 'system', 'downloader', 'task-upload']),
+    id: opaqueIdSchema,
+    orgId: opaqueIdSchema,
+    userId: opaqueIdSchema.nullable(),
+    actorType: z.enum(['user', 'api_key', 'oauth', 'agent', 'anonymous', 'system', 'device', 'task-upload']),
     actorRef: z.string().nullable(),
+    actorIssuer: z.string().nullable(),
     action: z.string(),
     targetType: z.string(),
     targetId: z.string().nullable(),
     targetName: z.string(),
     metadata: z.string().nullable(),
     createdAt: z.string(),
-    user: z.object({ id: z.string().nullable(), name: z.string(), image: z.string().nullable() }),
+    user: z.object({ id: opaqueIdSchema.nullable(), name: z.string(), image: z.string().nullable() }),
+    actor: z.object({ name: z.string(), image: z.string().nullable(), resolved: z.boolean() }),
   })
   .openapi('AuditEvent')
 
@@ -91,11 +100,11 @@ function toAuditEventDTO(e: AuditEventWithUser): z.infer<typeof activityEventSch
   return { ...e, createdAt: e.createdAt.toISOString() }
 }
 
-const activityPageSchema = pageSchema(activityEventSchema, 'ActivityPage')
+const activityPageSchema = cursorPageSchema(activityEventSchema, 'ActivityPage')
 
 const teamSummarySchema = z
   .object({
-    id: z.string(),
+    id: opaqueIdSchema,
     name: z.string(),
     slug: z.string(),
     logo: z.string().nullable(),
@@ -107,14 +116,14 @@ const teamSummarySchema = z
   })
   .openapi('TeamSummary')
 
-const teamListSchema = pageSchema(teamSummarySchema, 'TeamList')
+const teamListSchema = cursorPageSchema(teamSummarySchema, 'TeamList')
 
 const createLinkSchema = z.object({
   role: z.enum(['editor', 'viewer']).default('viewer'),
   expiresIn: z.number().int().min(1).optional(),
 })
 
-const joinSchema = z.object({ token: z.string().min(1) })
+const joinSchema = z.object({ token: opaqueTokenSchema })
 
 const grantEntitlementSchema = z.object({
   resourceType: z.literal('storage'),
@@ -133,28 +142,19 @@ const updateEntitlementSchema = z.object({
 // to the matching error factory — the http boundary the rule keeps the sub-usecase
 // status out of.
 function failureError(failure: { status: 400 | 404; error: string }) {
-  return failure.status === 404 ? notFound(failure.error) : badRequest(failure.error)
-}
-
-// Maps the image-upload gateway outcome ({ status, error }) to its error factory.
-function imageUploadError(status: 400 | 403 | 413 | 500 | 503, error: string) {
-  if (status === 413) return payloadTooLarge(error)
-  if (status === 503) return noStorage(error)
-  if (status === 403) return forbidden(error)
-  if (status === 500) return internalError(error)
-  return badRequest(error)
+  return failure.status === 404 ? notFound(textMessage(failure.error)) : badRequest(textMessage(failure.error))
 }
 
 // ── publicTeams ──────────────────────────────────────────────────────────────
 const inviteLinkInfoRoute = authRoute(
-  { access: 'public' },
+  { public: true },
   {
     operationId: 'getTeamInviteLink',
     summary: 'Get team invite link info',
     tags: ['Teams'],
     method: 'get',
     path: '/invite-links/{token}',
-    request: { params: z.object({ token: z.string() }) },
+    request: { params: z.object({ token: opaqueTokenSchema }) },
     responses: {
       200: jsonContent(inviteLinkInfoSchema, 'Invite link info'),
       404: errorResponse('Invalid or expired invite link'),
@@ -162,7 +162,7 @@ const inviteLinkInfoRoute = authRoute(
   },
 )
 
-export const publicTeams = new OpenAPIHono<Env>().openapi(inviteLinkInfoRoute, async (c) => {
+export const publicTeams = createRouter().openapi(inviteLinkInfoRoute, async (c) => {
   const info = await getInviteLinkInfo(c.get('deps'), c.req.valid('param').token)
   if (!info) throw notFound('Invalid or expired invite link')
   return c.json(toInviteLinkInfoDTO(info), 200)
@@ -170,15 +170,14 @@ export const publicTeams = new OpenAPIHono<Env>().openapi(inviteLinkInfoRoute, a
 
 // ── teams (member-scoped) ────────────────────────────────────────────────────
 const createInviteLinkRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.TEAM_INVITATIONS_CREATE] },
   {
     operationId: 'createTeamInviteLink',
     summary: 'Create a team invite link',
     tags: ['Teams'],
     method: 'post',
     path: '/{teamId}/invite-links',
-    middleware: [requireAuth] as const,
-    request: { params: z.object({ teamId: z.string() }), ...jsonBody(createLinkSchema) },
+    request: { params: z.object({ teamId: opaqueIdSchema }), ...jsonBody(createLinkSchema) },
     responses: {
       201: jsonContent(inviteLinkCreatedSchema, 'Created invite link'),
       403: errorResponse('Forbidden'),
@@ -187,15 +186,14 @@ const createInviteLinkRoute = authRoute(
 )
 
 const listInvitationsRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.TEAM_INVITATIONS_READ] },
   {
     operationId: 'listTeamInvitations',
     summary: 'List pending team invitations',
     tags: ['Teams'],
     method: 'get',
     path: '/{teamId}/invitations',
-    middleware: [requireAuth] as const,
-    request: { params: z.object({ teamId: z.string() }) },
+    request: { params: z.object({ teamId: opaqueIdSchema }) },
     responses: {
       200: jsonContent(pendingInvitationListSchema, 'Pending invitations'),
       403: errorResponse('Forbidden'),
@@ -204,15 +202,14 @@ const listInvitationsRoute = authRoute(
 )
 
 const joinTeamRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.TEAM_MEMBERS_CREATE] },
   {
     operationId: 'joinTeam',
     summary: 'Join a team with an invite token',
     tags: ['Teams'],
     method: 'post',
     path: '/{teamId}/members',
-    middleware: [requireAuth] as const,
-    request: { params: z.object({ teamId: z.string() }), ...jsonBody(joinSchema) },
+    request: { params: z.object({ teamId: opaqueIdSchema }), ...jsonBody(joinSchema) },
     responses: {
       200: jsonContent(z.object({ ok: z.literal(true) }), 'Joined'),
       404: errorResponse('Invalid invite link'),
@@ -223,37 +220,36 @@ const joinTeamRoute = authRoute(
 )
 
 const activityRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.TEAMS_READ] },
   {
     operationId: 'listTeamActivity',
     summary: 'List team activity',
     tags: ['Teams'],
     method: 'get',
     path: '/{teamId}/activity',
-    middleware: [requireAuth] as const,
     request: {
-      params: z.object({ teamId: z.string() }),
-      query: pageQuerySchema,
+      params: z.object({ teamId: opaqueIdSchema }),
+      query: cursorPageQuerySchema,
     },
     responses: {
       200: jsonContent(activityPageSchema, 'Activity'),
+      400: errorResponse('Invalid page token'),
       403: errorResponse('Forbidden'),
     },
   },
 )
 
 const setLogoRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.TEAMS_UPDATE] },
   {
     operationId: 'setTeamLogo',
     summary: 'Set team logo',
     tags: ['Teams'],
     method: 'put',
     path: '/{teamId}/logo',
-    middleware: [requireAuth] as const,
     // Body is multipart/form-data (a `file` field); parsed directly in the handler
     // rather than via a request schema (the form validator conflicts with formData()).
-    request: { params: z.object({ teamId: z.string() }) },
+    request: { params: z.object({ teamId: opaqueIdSchema }) },
     responses: {
       200: jsonContent(z.object({ url: z.string() }), 'Logo URL'),
       400: errorResponse('Bad request'),
@@ -266,15 +262,14 @@ const setLogoRoute = authRoute(
 )
 
 const deleteLogoRoute = authRoute(
-  { access: 'session' },
+  { scopes: [AuthorizationScope.TEAMS_UPDATE] },
   {
     operationId: 'deleteTeamLogo',
     summary: 'Delete team logo',
     tags: ['Teams'],
     method: 'delete',
     path: '/{teamId}/logo',
-    middleware: [requireAuth] as const,
-    request: { params: z.object({ teamId: z.string() }) },
+    request: { params: z.object({ teamId: opaqueIdSchema }) },
     responses: {
       204: { description: 'Deleted' },
       403: errorResponse('Forbidden'),
@@ -282,7 +277,7 @@ const deleteLogoRoute = authRoute(
   },
 )
 
-const teamsApp = new OpenAPIHono<Env>()
+const teamsApp = createRouter()
 
 export const teams = teamsApp
   .openapi(createInviteLinkRoute, async (c) => {
@@ -317,15 +312,23 @@ export const teams = teamsApp
     throw conflict('Already a member of this team')
   })
   .openapi(activityRoute, async (c) => {
-    const { page, pageSize } = c.req.valid('query')
-    const result = await listActivity(c.get('deps'), {
-      teamId: c.req.valid('param').teamId,
-      userId: c.get('userId')!,
-      page,
-      pageSize,
-    })
+    const { pageSize, pageToken } = c.req.valid('query')
+    const teamId = c.req.valid('param').teamId
+    const userId = c.get('userId')!
+    const page = {
+      query: await pageQueryFingerprint({ resource: 'team-activity', teamId, userId, pageSize }),
+      codec: createdAtIdCursorCodec,
+    }
+    const after = await decodeOptionalPageToken(c.get('platform'), pageToken, page)
+    const result = await listActivity(c.get('deps'), { teamId, userId, pageSize, after })
     if (!result.ok) throw forbidden()
-    return c.json({ items: result.result.items.map(toAuditEventDTO), total: result.result.total, page, pageSize }, 200)
+    return c.json(
+      {
+        items: result.result.items.map(toAuditEventDTO),
+        nextPageToken: await encodeNextPageToken(c.get('platform'), result.result.nextBoundary, page),
+      },
+      200,
+    )
   })
   .openapi(setLogoRoute, async (c) => {
     const teamId = c.req.valid('param').teamId
@@ -342,7 +345,7 @@ export const teams = teamsApp
     })
     if (result.ok) return c.json({ url: result.url }, 200)
     if (result.reason === 'forbidden') throw forbidden()
-    throw imageUploadError(result.status, result.error)
+    throw imageUploadError(result)
   })
   .openapi(deleteLogoRoute, async (c) => {
     const result = await deleteTeamLogo(c.get('deps'), {
@@ -356,28 +359,27 @@ export const teams = teamsApp
 
 // ── adminTeams ───────────────────────────────────────────────────────────────
 const listTeamsRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.TEAMS_READ], siteRole: 'admin' },
   {
     operationId: 'listTeams',
     summary: 'List teams',
     tags: ['Teams'],
     method: 'get',
     path: '/',
-    middleware: [requireAdmin] as const,
-    responses: { 200: jsonContent(teamListSchema, 'Teams') },
+    request: { query: cursorPageQuerySchema },
+    responses: { 200: jsonContent(teamListSchema, 'Teams'), 400: errorResponse('Invalid page token') },
   },
 )
 
 const getTeamRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.TEAMS_READ], siteRole: 'admin' },
   {
     operationId: 'getTeam',
     summary: 'Get a team',
     tags: ['Teams'],
     method: 'get',
     path: '/{teamId}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ teamId: z.string() }) },
+    request: { params: z.object({ teamId: opaqueIdSchema }) },
     responses: {
       200: jsonContent(teamSummarySchema, 'Team'),
       404: errorResponse('Team not found'),
@@ -386,15 +388,14 @@ const getTeamRoute = authRoute(
 )
 
 const listEntitlementsRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.TEAM_ENTITLEMENTS_READ], siteRole: 'admin' },
   {
     operationId: 'listTeamEntitlements',
     summary: 'List team quota entitlements',
     tags: ['Teams'],
     method: 'get',
     path: '/{teamId}/entitlements',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ teamId: z.string() }) },
+    request: { params: z.object({ teamId: opaqueIdSchema }) },
     responses: {
       200: jsonContent(entitlementListSchema, 'Entitlements'),
       400: errorResponse('Bad request'),
@@ -404,15 +405,14 @@ const listEntitlementsRoute = authRoute(
 )
 
 const grantEntitlementRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.TEAM_ENTITLEMENTS_CREATE], siteRole: 'admin' },
   {
     operationId: 'grantTeamEntitlement',
     summary: 'Grant a team entitlement',
     tags: ['Teams'],
     method: 'post',
     path: '/{teamId}/entitlements',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ teamId: z.string() }), ...jsonBody(grantEntitlementSchema) },
+    request: { params: z.object({ teamId: opaqueIdSchema }), ...jsonBody(grantEntitlementSchema) },
     responses: {
       201: jsonContent(entitlementResultSchema, 'Granted entitlement'),
       400: errorResponse('Bad request'),
@@ -422,15 +422,17 @@ const grantEntitlementRoute = authRoute(
 )
 
 const updateEntitlementRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.TEAM_ENTITLEMENTS_UPDATE], siteRole: 'admin' },
   {
     operationId: 'updateTeamEntitlement',
     summary: 'Update a team entitlement',
     tags: ['Teams'],
     method: 'patch',
     path: '/{teamId}/entitlements/{eid}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ teamId: z.string(), eid: z.string() }), ...jsonBody(updateEntitlementSchema) },
+    request: {
+      params: z.object({ teamId: opaqueIdSchema, eid: opaqueIdSchema }),
+      ...jsonBody(updateEntitlementSchema),
+    },
     responses: {
       200: jsonContent(entitlementResultSchema, 'Updated entitlement'),
       400: errorResponse('Bad request'),
@@ -440,15 +442,14 @@ const updateEntitlementRoute = authRoute(
 )
 
 const revokeEntitlementRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.TEAM_ENTITLEMENTS_DELETE], siteRole: 'admin' },
   {
     operationId: 'revokeTeamEntitlement',
     summary: 'Revoke a team entitlement',
     tags: ['Teams'],
     method: 'delete',
     path: '/{teamId}/entitlements/{eid}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ teamId: z.string(), eid: z.string() }) },
+    request: { params: z.object({ teamId: opaqueIdSchema, eid: opaqueIdSchema }) },
     responses: {
       204: { description: 'Revoked entitlement' },
       400: errorResponse('Bad request'),
@@ -457,10 +458,16 @@ const revokeEntitlementRoute = authRoute(
   },
 )
 
-export const adminTeams = new OpenAPIHono<Env>()
+export const adminTeams = createRouter()
   .openapi(listTeamsRoute, async (c) => {
-    const { items } = await listTeams(c.get('deps'))
-    return c.json({ items, total: items.length, page: 1, pageSize: items.length }, 200)
+    const { pageSize, pageToken } = c.req.valid('query')
+    const page = { query: await pageQueryFingerprint({ resource: 'teams', pageSize }), codec: createdAtIdCursorCodec }
+    const after = await decodeOptionalPageToken(c.get('platform'), pageToken, page)
+    const result = await listTeams(c.get('deps'), { pageSize, after })
+    return c.json(
+      { items: result.items, nextPageToken: await encodeNextPageToken(c.get('platform'), result.nextBoundary, page) },
+      200,
+    )
   })
   .openapi(getTeamRoute, async (c) => {
     const team = await getTeam(c.get('deps'), c.req.valid('param').teamId)

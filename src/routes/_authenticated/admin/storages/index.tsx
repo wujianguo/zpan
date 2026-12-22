@@ -1,7 +1,7 @@
 import { FREE_STORAGE_LIMIT, StorageStatus, StorageStatusReason } from '@shared/constants'
 import type { Storage } from '@shared/types'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, useNavigate, useSearch } from '@tanstack/react-router'
 import {
   Activity,
   AlertTriangle,
@@ -24,8 +24,10 @@ import {
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { AdminFormDrawer, AdminFormLabel } from '@/components/admin/admin-form-drawer'
+import { z } from 'zod'
+import { AdminFormDrawer, AdminFormField, AdminSwitchField } from '@/components/admin/admin-form-drawer'
 import { AdminPageHeader } from '@/components/admin/admin-page-header'
+import { DATA_UNITS, DataAmountInput, type DataUnit } from '@/components/admin/data-amount-input'
 import { DeleteStorageDialog } from '@/components/admin/delete-storage-dialog'
 import { StorageFormDrawer } from '@/components/admin/storage-form-drawer'
 import { ProBadge } from '@/components/ProBadge'
@@ -48,7 +50,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
+import { useUrlText } from '@/hooks/use-url-text'
 import { useEntitlement } from '@/hooks/useEntitlement'
 import {
   ApiError,
@@ -60,8 +62,21 @@ import {
 } from '@/lib/api'
 import { eplistProviderLabel, listEplistProviders } from '@/lib/eplist'
 import { formatSize } from '@/lib/format'
+import { enumParam, textParam } from '@/lib/list-search'
+
+const STORAGE_FILTERS = ['all', 'healthy', 'attention', 'failed', 'disabled'] as const
+const STORAGE_SORTS = ['default', 'usage', 'used', 'bucket'] as const
+
+export const storagesSearchSchema = z.object({
+  filter: enumParam(STORAGE_FILTERS),
+  sort: enumParam(STORAGE_SORTS),
+  q: textParam,
+})
+
+type StoragesSearch = z.infer<typeof storagesSearchSchema>
 
 export const Route = createFileRoute('/_authenticated/admin/storages/')({
+  validateSearch: storagesSearchSchema,
   component: StoragesPage,
 })
 
@@ -74,14 +89,11 @@ type StorageHealth =
 type StorageTestStep = 'creating' | 'uploading' | 'cleanup'
 type StorageTestPosition = StorageTestStep | 'done'
 type StorageTestStepState = 'done' | 'failed' | 'active' | 'pending'
-type StorageFilter = 'all' | 'healthy' | 'attention' | 'failed' | 'disabled'
-type StorageSort = 'default' | 'usage' | 'used' | 'bucket'
+type StorageFilter = (typeof STORAGE_FILTERS)[number]
 
 const TEST_CONTENT = 'zpan storage connection test\n'
-const DATA_UNITS = { MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 } as const
 const DISPLAY_DATA_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const
 
-type DataUnit = keyof typeof DATA_UNITS
 type BillingForm = {
   capacityValue: string
   capacityUnit: DataUnit
@@ -140,9 +152,24 @@ export function StoragesPage() {
   const [testHealth, setTestHealth] = useState<StorageHealth>({ status: 'idle' })
   const [testStep, setTestStep] = useState<StorageTestPosition>('done')
   const [testFailedStep, setTestFailedStep] = useState<StorageTestStep | null>(null)
-  const [filter, setFilter] = useState<StorageFilter>('all')
-  const [sort, setSort] = useState<StorageSort>('default')
-  const [query, setQuery] = useState('')
+  const navigate = useNavigate()
+  const listSearch = useSearch({ from: '/_authenticated/admin/storages/' })
+  const filter = listSearch.filter ?? 'all'
+  const sort = listSearch.sort ?? 'default'
+  const query = listSearch.q ?? ''
+
+  function updateListSearch(next: StoragesSearch, replace = false) {
+    navigate({
+      to: '/admin/storages',
+      search: {
+        filter: next.filter === 'all' ? undefined : next.filter,
+        sort: next.sort === 'default' ? undefined : next.sort,
+        q: next.q || undefined,
+      },
+      replace,
+    })
+  }
+  const [queryText, setQueryText] = useUrlText(query, (q) => updateListSearch({ ...listSearch, q }, true))
 
   const storagesQuery = useQuery({
     queryKey: ['admin', 'storages'],
@@ -351,15 +378,15 @@ export function StoragesPage() {
 
       <StorageOverview storages={storages} />
 
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex w-fit max-w-full flex-wrap gap-0.5 rounded-lg border bg-card p-1">
-          {(['all', 'healthy', 'attention', 'failed', 'disabled'] as const).map((value) => (
+          {STORAGE_FILTERS.map((value) => (
             <Button
               key={value}
               variant={filter === value ? 'secondary' : 'ghost'}
               size="sm"
               className="h-7 rounded-md px-2.5 text-[11px]"
-              onClick={() => setFilter(value)}
+              onClick={() => updateListSearch({ ...listSearch, filter: value })}
             >
               {t(`admin.storages.filter.${value}`)}
               <span className="ml-1 rounded-full bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground">
@@ -369,21 +396,26 @@ export function StoragesPage() {
           ))}
         </div>
         <div className="flex gap-2">
-          <div className="relative min-w-0 flex-1 sm:w-60">
+          <div className="relative min-w-0 flex-1 lg:w-60">
             <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              value={queryText}
+              onChange={(event) => setQueryText(event.target.value)}
               placeholder={t('admin.storages.searchPlaceholder')}
               className="h-8 rounded-lg bg-card pl-9 text-xs"
             />
           </div>
-          <Select value={sort} onValueChange={(value) => setSort(value as StorageSort)}>
+          <Select
+            value={sort}
+            onValueChange={(value) =>
+              updateListSearch({ ...listSearch, sort: storagesSearchSchema.shape.sort.parse(value) })
+            }
+          >
             <SelectTrigger className="h-8 w-36 rounded-lg bg-card text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {(['default', 'usage', 'used', 'bucket'] as const).map((value) => (
+              {STORAGE_SORTS.map((value) => (
                 <SelectItem key={value} value={value}>
                   {t(`admin.storages.sort.${value}`)}
                 </SelectItem>
@@ -991,10 +1023,9 @@ function StorageEgressBillingDrawer({
     <AdminFormDrawer
       open={open}
       onOpenChange={onOpenChange}
-      onOpenAutoFocus={(event) => event.preventDefault()}
       title={t('admin.storages.billingTitle')}
       description={t('admin.storages.billingDescription', { bucket: storage?.bucket ?? '' })}
-      bodyClassName="space-y-3"
+      bodyClassName="grid auto-rows-min content-start gap-4"
       formProps={{
         onSubmit: (event) => {
           event.preventDefault()
@@ -1012,19 +1043,16 @@ function StorageEgressBillingDrawer({
         </>
       }
     >
-      <section className="space-y-1.5">
-        <div className="min-w-0">
-          <AdminFormLabel htmlFor="storage-capacity-value" className="font-medium" required>
-            {t('admin.storages.fieldCapacity')}
-          </AdminFormLabel>
-          <p id="storage-capacity-description" className="text-xs leading-5 text-muted-foreground">
-            {t('admin.storages.capacityHint')}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
+      <AdminFormField
+        id="storage-capacity-value"
+        label={t('admin.storages.fieldCapacity')}
+        description={t('admin.storages.capacityHint')}
+        required
+      >
+        <div>
           <DataAmountInput
             id="storage-capacity-value"
-            describedBy="storage-capacity-description"
+            describedBy="storage-capacity-value-description"
             min={0}
             placeholder={t('admin.storages.capacityPlaceholder')}
             value={form.capacityValue}
@@ -1034,72 +1062,59 @@ function StorageEgressBillingDrawer({
             onUnitChange={(capacityUnit) => onFormChange({ ...form, capacityUnit })}
           />
         </div>
-      </section>
+      </AdminFormField>
 
-      <section className="space-y-2 border-t pt-3">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <AdminFormLabel
-              htmlFor="egressCreditBillingEnabled"
-              className="font-medium"
-              help={t('admin.storages.egressBillingHint')}
-            >
-              <span>{t('admin.storages.egressBilling')}</span>
-              <ProBadge className="px-1.5 py-0 text-[10px] leading-4" />
-            </AdminFormLabel>
-            {!hasTrafficBilling && (
-              <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
-                {t('admin.storages.egressBillingBusinessOnly')}
-              </p>
-            )}
-          </div>
-          <Switch
-            id="egressCreditBillingEnabled"
-            className="mt-0.5"
-            disabled={!hasTrafficBilling}
-            checked={form.enabled}
-            onCheckedChange={(enabled) => onFormChange({ ...form, enabled: hasTrafficBilling && enabled })}
+      <AdminSwitchField
+        id="egressCreditBillingEnabled"
+        label={
+          <>
+            <span>{t('admin.storages.egressBilling')}</span>
+            <ProBadge className="px-1.5 py-0 text-[10px] leading-4" />
+          </>
+        }
+        help={t('admin.storages.egressBillingHint')}
+        description={hasTrafficBilling ? undefined : t('admin.storages.egressBillingBusinessOnly')}
+        disabled={!hasTrafficBilling}
+        checked={form.enabled}
+        onCheckedChange={(enabled) => onFormChange({ ...form, enabled: hasTrafficBilling && enabled })}
+      />
+
+      <AdminFormField
+        id="storage-egress-credit-unit-value"
+        label={t('admin.storages.egressBillingUnit')}
+        required={hasTrafficBilling && form.enabled}
+      >
+        <div>
+          <DataAmountInput
+            id="storage-egress-credit-unit-value"
+            min={1}
+            placeholder={t('admin.storages.egressBillingUnitPlaceholder')}
+            value={form.unitValue}
+            unit={form.unit}
+            disabled={billingFieldsDisabled}
+            required={hasTrafficBilling && form.enabled}
+            onValueChange={(unitValue) => onFormChange({ ...form, unitValue })}
+            onUnitChange={(unit) => onFormChange({ ...form, unit })}
           />
         </div>
+      </AdminFormField>
 
-        <div className="space-y-2.5">
-          <div className="space-y-1">
-            <AdminFormLabel htmlFor="storage-egress-credit-unit-value" required={hasTrafficBilling && form.enabled}>
-              {t('admin.storages.egressBillingUnit')}
-            </AdminFormLabel>
-            <div className="flex items-center gap-2">
-              <DataAmountInput
-                id="storage-egress-credit-unit-value"
-                min={1}
-                placeholder={t('admin.storages.egressBillingUnitPlaceholder')}
-                value={form.unitValue}
-                unit={form.unit}
-                disabled={billingFieldsDisabled}
-                required={hasTrafficBilling && form.enabled}
-                onValueChange={(unitValue) => onFormChange({ ...form, unitValue })}
-                onUnitChange={(unit) => onFormChange({ ...form, unit })}
-              />
-            </div>
-          </div>
-          <div className="space-y-1">
-            <AdminFormLabel htmlFor="storage-egress-credit-per-unit" required={hasTrafficBilling && form.enabled}>
-              {t('admin.storages.egressBillingCredits')}
-            </AdminFormLabel>
-            <Input
-              id="storage-egress-credit-per-unit"
-              type="number"
-              min={1}
-              step={1}
-              value={form.credits}
-              placeholder={t('admin.storages.egressBillingCreditsPlaceholder')}
-              disabled={billingFieldsDisabled}
-              aria-required={hasTrafficBilling && form.enabled ? true : undefined}
-              onChange={(event) => onFormChange({ ...form, credits: event.target.value })}
-              className="w-48"
-            />
-          </div>
-        </div>
-      </section>
+      <AdminFormField
+        id="storage-egress-credit-per-unit"
+        label={t('admin.storages.egressBillingCredits')}
+        required={hasTrafficBilling && form.enabled}
+      >
+        <Input
+          type="number"
+          min={1}
+          step={1}
+          value={form.credits}
+          placeholder={t('admin.storages.egressBillingCreditsPlaceholder')}
+          disabled={billingFieldsDisabled}
+          onChange={(event) => onFormChange({ ...form, credits: event.target.value })}
+          className="w-48"
+        />
+      </AdminFormField>
     </AdminFormDrawer>
   )
 }
@@ -1138,58 +1153,6 @@ function egressBillingPayload(form: BillingForm) {
     unitBytes: Math.max(1, Math.floor(Number(form.unitValue))) * DATA_UNITS[form.unit],
     creditsPerUnit: Math.max(1, Math.floor(Number(form.credits))),
   }
-}
-
-function DataAmountInput({
-  id,
-  describedBy,
-  value,
-  unit,
-  min,
-  placeholder,
-  disabled,
-  required,
-  onValueChange,
-  onUnitChange,
-}: {
-  id: string
-  describedBy?: string
-  value: string
-  unit: DataUnit
-  min: number
-  placeholder?: string
-  disabled?: boolean
-  required?: boolean
-  onValueChange: (value: string) => void
-  onUnitChange: (unit: DataUnit) => void
-}) {
-  return (
-    <div className="flex h-9 w-48 items-center overflow-hidden rounded-md border border-input bg-transparent shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 has-disabled:pointer-events-none has-disabled:opacity-50 dark:bg-input/30">
-      <Input
-        id={id}
-        aria-describedby={describedBy}
-        type="number"
-        min={min}
-        step={1}
-        value={value}
-        placeholder={placeholder}
-        disabled={disabled}
-        aria-required={required ? true : undefined}
-        onChange={(event) => onValueChange(event.target.value)}
-        className="h-8 flex-1 rounded-none border-0 bg-transparent shadow-none focus-visible:ring-0"
-      />
-      <Select value={unit} disabled={disabled} onValueChange={(nextUnit) => onUnitChange(nextUnit as DataUnit)}>
-        <SelectTrigger className="h-8 w-20 rounded-none border-0 border-l bg-transparent px-2 shadow-none focus-visible:ring-0">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="MB">MB</SelectItem>
-          <SelectItem value="GB">GB</SelectItem>
-          <SelectItem value="TB">TB</SelectItem>
-        </SelectContent>
-      </Select>
-    </div>
-  )
 }
 
 function bytesToUnit(bytes: number): DataUnit {

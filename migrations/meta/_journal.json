@@ -575,6 +575,265 @@
       "when": 1785351402721,
       "tag": "0082_agent_oauth_consent_last_used_at",
       "breakpoints": true
+    },
+    {
+      "idx": 83,
+      "version": "6",
+      "when": 1785388050472,
+      "tag": "0083_external-resource-oauth",
+      "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "6",
+      "when": 1785388374965,
+      "tag": "0084_better-auth-account-issuer",
+      "breakpoints": true
+    },
+    {
+      "idx": 85,
+      "version": "6",
+      "when": 1785388778835,
+      "tag": "0085_oauth-jwt-revocation",
+      "breakpoints": true
+    },
+    {
+      "idx": 86,
+      "version": "6",
+      "when": 1785456041947,
+      "tag": "0086_agent-audit-identity",
+      "breakpoints": true
+    },
+    {
+      "idx": 87,
+      "version": "6",
+      "when": 1785462114956,
+      "tag": "0087_x402_capacity_purchases",
+      "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "6",
+      "when": 1785471548091,
+      "tag": "0088_x402_tenant_idempotency",
+      "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "6",
+      "when": 1785506906336,
+      "tag": "0089_better-auth-account-issuer-backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 90,
+      "version": "6",
+      "when": 1785649535282,
+      "tag": "0090_oauth-rar-par",
+      "breakpoints": true
+    },
+    {
+      "idx": 91,
+      "version": "6",
+      "when": 1785721689950,
+      "tag": "0091_oauth-client-registration-management",
+      "breakpoints": true
+    },
+    {
+      "idx": 92,
+      "version": "6",
+      "when": 1785867717485,
+      "tag": "0092_audit-event-key",
+      "breakpoints": true
+    },
+    {
+      "idx": 93,
+      "version": "6",
+      "when": 1786165482732,
+      "tag": "0093_actor_attribution",
+      "breakpoints": true
+    },
+    {
+      "idx": 94,
+      "version": "6",
+      "when": 1794200588182,
+      "tag": "0094_better_auth_rc3_fields",
+      "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "6",
+      "when": 1794200890155,
+      "tag": "0095_backfill_oauth_client_application_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "6",
+      "when": 1794238525719,
+      "tag": "0096_media-libraries",
+      "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "6",
+      "when": 1794519095896,
+      "tag": "0097_better-auth-stable-account-id",
+      "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "6",
+      "when": 1794532757826,
+      "tag": "0098_drop-account-issuer",
+      "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "6",
+      "when": 1794981679770,
+      "tag": "0099_media-scrapes",
+      "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "6",
+      "when": 1795755749095,
+      "tag": "0100_matter-metadata",
+      "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "6",
+      "when": 1795761038419,
+      "tag": "0101_torrent-cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "6",
+      "when": 1795762674483,
+      "tag": "0102_drop-media-scrapes",
+      "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "6",
+      "when": 1795762675269,
+      "tag": "0103_remove-media-scraper-data",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "6",
+      "when": 1795764168326,
+      "tag": "0104_torrent-cache-fill",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "6",
+      "when": 1795771963632,
+      "tag": "0105_matter-created-by-task",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "6",
+      "when": 1795774865343,
+      "tag": "0106_stremthru-links",
+      "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "6",
+      "when": 1795785168117,
+      "tag": "0107_torrent_extra_objects",
+      "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "6",
+      "when": 1795801599687,
+      "tag": "0108_torrents-rework",
+      "breakpoints": true
+    },
+    {
+      "idx": 109,
+      "version": "6",
+      "when": 1795801606317,
+      "tag": "0109_torrent-entries",
+      "breakpoints": true
+    },
+    {
+      "idx": 110,
+      "version": "6",
+      "when": 1795809910037,
+      "tag": "0110_workspace-torrents",
+      "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "6",
+      "when": 1795809910791,
+      "tag": "0111_stremthru-links-by-torrent-file",
+      "breakpoints": true
+    },
+    {
+      "idx": 112,
+      "version": "6",
+      "when": 1795810432228,
+      "tag": "0112_download-task-list-only",
+      "breakpoints": true
+    },
+    {
+      "idx": 113,
+      "version": "6",
+      "when": 1795814311302,
+      "tag": "0113_workspace-torrents-unique-keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 114,
+      "version": "6",
+      "when": 1795852039731,
+      "tag": "0114_torrent-stream",
+      "breakpoints": true
+    },
+    {
+      "idx": 115,
+      "version": "6",
+      "when": 1795872616735,
+      "tag": "0115_workspace-torrents-stored-status",
+      "breakpoints": true
+    },
+    {
+      "idx": 116,
+      "version": "6",
+      "when": 1795922257678,
+      "tag": "0116_automatic-storage-backfills",
+      "breakpoints": true
+    },
+    {
+      "idx": 117,
+      "version": "6",
+      "when": 1795985697292,
+      "tag": "0117_one-active-media-library-scan",
+      "breakpoints": true
+    },
+    {
+      "idx": 118,
+      "version": "6",
+      "when": 1795985715588,
+      "tag": "0118_add-active-media-library-scan-index",
+      "breakpoints": true
+    },
+    {
+      "idx": 119,
+      "version": "6",
+      "when": 1795992911580,
+      "tag": "0119_media-library-index-digest",
+      "breakpoints": true
     }
   ]
 }

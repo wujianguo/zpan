@@ -5,8 +5,9 @@ import type { StorageObject } from '@shared/types'
 import { cleanup, fireEvent, render } from '@testing-library/react'
 import type React from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { FileActionsContextContent } from './file-actions-menu'
 import { FileRowActions } from './file-row-actions'
-import type { FileActionHandlers } from './types'
+import type { FileActionHandlers, MediaLibraryActions } from './types'
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -18,15 +19,23 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('lucide-react', () => ({
   Archive: () => null,
+  Clapperboard: () => null,
   Copy: () => null,
   Download: () => null,
   EllipsisVertical: () => null,
+  Eye: () => null,
   FileArchive: () => null,
+  Film: () => null,
   FolderInput: () => null,
+  FolderOpen: () => null,
   Link: () => null,
+  Info: () => null,
   Pencil: () => null,
+  ArrowRightLeft: () => null,
+  RefreshCw: () => null,
   Share2: () => null,
   Trash2: () => null,
+  X: () => null,
 }))
 
 vi.mock('@/components/ui/button', () => ({
@@ -51,7 +60,30 @@ vi.mock('@/components/ui/dropdown-menu', () => ({
   DropdownMenuSeparator: () => <hr />,
   DropdownMenuSub: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   DropdownMenuSubContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  DropdownMenuSubTrigger: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  DropdownMenuSubTrigger: ({ children }: { children: React.ReactNode }) => (
+    <div role="menuitem" tabIndex={0}>
+      {children}
+    </div>
+  ),
+}))
+
+vi.mock('@/components/ui/context-menu', () => ({
+  ContextMenuContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  ContextMenuItem: ({ children, onClick }: { children: React.ReactNode; onClick?: React.MouseEventHandler }) => (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: test mock
+    // biome-ignore lint/a11y/useFocusableInteractive: test mock
+    <div role="menuitem" onClick={onClick}>
+      {children}
+    </div>
+  ),
+  ContextMenuSeparator: () => <hr />,
+  ContextMenuSub: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  ContextMenuSubContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  ContextMenuSubTrigger: ({ children }: { children: React.ReactNode }) => (
+    <div role="menuitem" tabIndex={0}>
+      {children}
+    </div>
+  ),
 }))
 
 // ---------------------------------------------------------------------------
@@ -84,11 +116,16 @@ function makeObject(dirtype: DirType = DirType.FILE): StorageObject {
 afterEach(cleanup)
 
 describe('FileRowActions — component rendering', () => {
-  it('renders nothing when no action handlers provided (only onOpen)', () => {
+  it('includes open in the row action menu so it matches the context menu', () => {
     const item = makeObject()
-    const handlers = { onOpen: vi.fn() } as unknown as FileActionHandlers
-    const { container } = render(<FileRowActions item={item} handlers={handlers} />)
-    expect(container.firstChild).toBeNull()
+    const onOpen = vi.fn()
+    const handlers = { onOpen } as unknown as FileActionHandlers
+    const { getByRole } = render(<FileRowActions item={item} handlers={handlers} />)
+
+    const openItem = getByRole('menuitem', { name: 'files.preview' })
+    fireEvent.click(openItem)
+
+    expect(onOpen).toHaveBeenCalledWith(item)
   })
 
   it('renders dropdown when onCopyUrl is provided', () => {
@@ -96,6 +133,53 @@ describe('FileRowActions — component rendering', () => {
     const handlers = { onOpen: vi.fn(), onCopyUrl: vi.fn() } as unknown as FileActionHandlers
     const { container } = render(<FileRowActions item={item} handlers={handlers} />)
     expect(container.firstChild).not.toBeNull()
+  })
+
+  it('renders the same complete action set in row and context menus', () => {
+    const item = { ...makeObject(), name: 'archive.zip' }
+    const handlers: FileActionHandlers = {
+      onOpen: vi.fn(),
+      onDetails: vi.fn(),
+      onDownload: vi.fn(),
+      onCopyUrl: vi.fn(),
+      onRename: vi.fn(),
+      onCopy: vi.fn(),
+      onMove: vi.fn(),
+      onTransfer: vi.fn(),
+      onShare: vi.fn(),
+      onCompress: vi.fn(),
+      onExtract: vi.fn(),
+      onTrash: vi.fn(),
+      onDelete: vi.fn(),
+    }
+
+    const rowView = render(<FileRowActions item={item} handlers={handlers} />)
+    const rowActions = rowView.getAllByRole('menuitem').map((element) => element.textContent)
+    cleanup()
+
+    const contextView = render(<FileActionsContextContent item={item} handlers={handlers} />)
+    const contextActions = contextView.getAllByRole('menuitem').map((element) => element.textContent)
+
+    expect(contextActions).toEqual(rowActions)
+    expect(contextActions).toEqual([
+      'files.details',
+      'files.preview',
+      'files.download',
+      'ihost.copy.url',
+      'ihost.copy.raw',
+      'ihost.copy.markdown',
+      'ihost.copy.html',
+      'ihost.copy.bbcode',
+      'files.rename',
+      'files.copy',
+      'files.moveTo',
+      'files.transferToSpace',
+      'share.menuItem',
+      'files.compress',
+      'files.extract',
+      'files.moveToTrash',
+      'common.delete',
+    ])
   })
 
   it('renders dropdown when onDelete is provided', () => {
@@ -209,5 +293,73 @@ describe('FileRowActions — component rendering', () => {
     expect(compressItem).toBeDefined()
     fireEvent.click(compressItem!)
     expect(onCompress).toHaveBeenCalledWith(item)
+  })
+
+  it('offers the media match on videos and folders only [spec: media-catalog/edit-match]', () => {
+    const onMediaMatch = vi.fn()
+    const labels = (item: StorageObject, handlers: Partial<FileActionHandlers> = { onMediaMatch }) => {
+      const view = render(<FileRowActions item={item} handlers={{ onOpen: vi.fn(), ...handlers }} />)
+      const items = view.getAllByRole('menuitem')
+      return { items, text: items.map((el) => el.textContent) }
+    }
+    const video = { ...makeObject(), name: 'bbb.mkv', type: 'video/x-matroska' }
+
+    const videoView = labels(video)
+    fireEvent.click(videoView.items.find((el) => el.textContent === 'mediaMatch.menuItem')!)
+    expect(onMediaMatch).toHaveBeenCalledWith(video)
+    cleanup()
+    expect(labels(makeObject(DirType.USER_FOLDER)).text).toContain('mediaMatch.menuItem')
+    cleanup()
+    expect(labels(makeObject()).text).not.toContain('mediaMatch.menuItem')
+    cleanup()
+    // A viewer's file manager passes no handler.
+    expect(labels(video, {}).text).not.toContain('mediaMatch.menuItem')
+  })
+
+  it('offers media library actions on folders only, following the folder state, with no metadata scraping [spec: media-library/no-server-scraping]', () => {
+    const folder = makeObject(DirType.USER_FOLDER)
+    const library = { id: 'lib-1', folderId: folder.id } as ReturnType<MediaLibraryActions['libraryFor']>
+    const actions = (overrides: Partial<MediaLibraryActions>): MediaLibraryActions => ({
+      locked: false,
+      libraryFor: () => undefined,
+      onSet: vi.fn(),
+      onRemove: vi.fn(),
+      onRescan: vi.fn(),
+      ...overrides,
+    })
+    const labels = (item: StorageObject, mediaLibrary: MediaLibraryActions) => {
+      const view = render(<FileRowActions item={item} handlers={{ onOpen: vi.fn(), mediaLibrary }} />)
+      const items = view.getAllByRole('menuitem')
+      return { items, text: items.map((el) => el.textContent) }
+    }
+
+    const plain = actions({})
+    const unmarked = labels(folder, plain)
+    expect(unmarked.text).toContain('mediaLibrary.set')
+    fireEvent.click(unmarked.items.find((el) => el.textContent === 'mediaLibrary.set')!)
+    expect(plain.onSet).toHaveBeenCalledWith(folder)
+    cleanup()
+
+    const marked = actions({ libraryFor: () => library })
+    const markedView = labels(folder, marked)
+    expect(markedView.text).not.toContain('mediaLibrary.set')
+    fireEvent.click(markedView.items.find((el) => el.textContent === 'mediaLibrary.rescan')!)
+    expect(markedView.text).not.toContain('mediaLibrary.scrape')
+    fireEvent.click(markedView.items.find((el) => el.textContent === 'mediaLibrary.remove')!)
+    expect(marked.onRescan).toHaveBeenCalledWith(library)
+    expect(marked.onRemove).toHaveBeenCalledWith(library)
+    cleanup()
+
+    expect(labels(folder, actions({ locked: true })).text.some((text) => text?.startsWith('mediaLibrary.'))).toBe(false)
+    cleanup()
+
+    const lapsed = actions({ locked: true, libraryFor: () => library })
+    const lapsedView = labels(folder, lapsed)
+    expect(lapsedView.text.filter((text) => text?.startsWith('mediaLibrary.'))).toEqual(['mediaLibrary.remove'])
+    fireEvent.click(lapsedView.items.find((el) => el.textContent === 'mediaLibrary.remove')!)
+    expect(lapsed.onRemove).toHaveBeenCalledWith(library)
+    cleanup()
+
+    expect(labels(makeObject(DirType.FILE), plain).text.some((text) => text?.startsWith('mediaLibrary.'))).toBe(false)
   })
 })

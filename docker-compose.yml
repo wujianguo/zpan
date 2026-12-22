@@ -30,14 +30,20 @@ services:
     hostname: zpan-downloader
     command: ["--config", "/data/config.yaml", "downloader", "up"]
     ports:
-      - "${ZPAN_BT_PORT:-6881}:${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-6881}/tcp"
-      - "${ZPAN_BT_PORT:-6881}:${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-6881}/udp"
+      # BitTorrent port; one variable keeps the host and container sides equal.
+      # ZPAN_BT_PORT is the older name, still read when the new one is unset.
+      - "${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-${ZPAN_BT_PORT:-6881}}:${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-${ZPAN_BT_PORT:-6881}}/tcp"
+      - "${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-${ZPAN_BT_PORT:-6881}}:${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-${ZPAN_BT_PORT:-6881}}/udp"
+      # Streaming engine port; one variable keeps the host and container sides equal.
+      - "${ZPAN_DOWNLOADER_STREAM_LISTEN_PORT:-6882}:${ZPAN_DOWNLOADER_STREAM_LISTEN_PORT:-6882}/tcp"
+      - "${ZPAN_DOWNLOADER_STREAM_LISTEN_PORT:-6882}:${ZPAN_DOWNLOADER_STREAM_LISTEN_PORT:-6882}/udp"
     environment:
       - ZPAN_SERVER_URL=http://zpan:8222
       - ZPAN_DOWNLOADER_ENGINE=${ZPAN_DOWNLOADER_ENGINE:-auto}
       - ZPAN_DOWNLOADER_DOWNLOAD_DIR=/data/downloads
       - ZPAN_DOWNLOADER_STATE_DIR=/data/state
-      - ZPAN_DOWNLOADER_BT_LISTEN_PORT=${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-6881}
+      - ZPAN_DOWNLOADER_BT_LISTEN_PORT=${ZPAN_DOWNLOADER_BT_LISTEN_PORT:-${ZPAN_BT_PORT:-6881}}
+      - ZPAN_DOWNLOADER_STREAM_LISTEN_PORT=${ZPAN_DOWNLOADER_STREAM_LISTEN_PORT:-6882}
       - ZPAN_DOWNLOADER_SEED_CACHE_LIMIT=${ZPAN_DOWNLOADER_SEED_CACHE_LIMIT:-10GB}
     volumes:
       - downloader-data:/data
@@ -45,6 +51,8 @@ services:
     depends_on:
       zpan:
         condition: service_healthy
+    # Lets in-flight uploads finish on stop: downloader.shutdown_timeout (5m) plus time for the final reports.
+    stop_grace_period: 6m
     restart: unless-stopped
 
 volumes:

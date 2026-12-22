@@ -1,0 +1,87 @@
+# Actions copies this file to the repository root before building.
+# Tests continue to use the unmodified upstream wrangler.toml and local fakes.
+name = "zpan"
+main = "./workers/bootstrap.ts"
+compatibility_date = "2026-04-12"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+workers_dev = true
+preview_urls = true
+logpush = false
+routes = [{ pattern = "pan.apphub.work", custom_domain = true }]
+
+[assets]
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = [
+  "/api", "/api/*",
+  "/.well-known/oauth-authorization-server/*",
+  "/.well-known/openid-configuration/*",
+  "/.well-known/oauth-protected-resource/*",
+  "/.well-known/zpan-domain-verification/*",
+  "/dav", "/dav/*", "/stremthru", "/stremthru/*",
+  "/ih/*", "/r/*", "/s/*",
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "zpan-db"
+database_id = "926061a6-722d-48e2-9697-b33e930bfb48"
+migrations_dir = "./migrations"
+
+# Production had no CACHE_KV binding. Retain memory caching rather than using
+# the upstream account's namespace ID or provisioning an unrelated namespace.
+[vars]
+ZPAN_CLOUD_URL = "https://cloud.zpan.space"
+ZPAN_CACHE_MODE = "memory"
+
+[[ratelimits]]
+name = "WEBDAV_RATE_LIMITER"
+namespace_id = "2801"
+[ratelimits.simple]
+limit = 3600
+period = 60
+
+[[send_email]]
+name = "EMAIL"
+
+[[queues.producers]]
+binding = "ARCHIVE_QUEUE"
+queue = "zpan-archive-jobs"
+
+[[queues.consumers]]
+queue = "zpan-archive-jobs"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 3
+
+[[r2_buckets]]
+binding = "PUBLIC_IMAGES"
+bucket_name = "zpan-public-images"
+
+[[durable_objects.bindings]]
+name = "DOWNLOAD_HUB"
+class_name = "DownloadHub"
+
+# Upstream Durable Object migration history; the existing Worker has no DOs.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DownloaderWake"]
+[[migrations]]
+tag = "v2"
+deleted_classes = ["DownloaderWake"]
+new_sqlite_classes = ["DownloadHub"]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true
+[observability.traces]
+enabled = false
+
+# Preserve the account-wide Cron budget: ZPan gets four of five triggers.
+# The historical deployment omitted hourly stats and instance telemetry.
+[triggers]
+crons = ["*/10 * * * *", "0 */6 * * *", "0 0 1 * *", "0 4 * * *"]

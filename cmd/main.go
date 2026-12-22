@@ -11,12 +11,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/saltbo/zpan/internal/buildinfo"
 	"github.com/saltbo/zpan/internal/client"
 	"github.com/saltbo/zpan/internal/config"
 	"github.com/saltbo/zpan/internal/downloader"
 	_ "github.com/saltbo/zpan/pkg/downloaders/aria2"
 	_ "github.com/saltbo/zpan/pkg/downloaders/httpdl"
 	_ "github.com/saltbo/zpan/pkg/downloaders/qbittorrent"
+	_ "github.com/saltbo/zpan/pkg/downloaders/stream"
 	"github.com/saltbo/zpan/pkg/system"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -36,9 +38,11 @@ func rootCommand() *cobra.Command {
 	var logLevel string
 
 	root := &cobra.Command{
-		Use:   "zpan",
-		Short: "Command line tools for ZPan",
+		Use:     "zpan",
+		Short:   "Command line tools for ZPan",
+		Version: buildinfo.String(),
 	}
+	root.SetVersionTemplate("{{.Version}}\n")
 	root.PersistentFlags().StringVar(&cfgFile, "config", config.DefaultConfigPath(), "config file")
 	root.PersistentFlags().StringVar(&logLevel, "log-level", "info", "log level: debug, info, warn, error")
 	root.PersistentPreRun = func(cmd *cobra.Command, args []string) {
@@ -48,7 +52,19 @@ func rootCommand() *cobra.Command {
 
 	root.AddCommand(configCommand(v, &cfgFile))
 	root.AddCommand(downloaderCommand(v, &cfgFile))
+	root.AddCommand(versionCommand())
 	return root
+}
+
+func versionCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print the release version and commit",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			fmt.Fprintln(cmd.OutOrStdout(), buildinfo.String())
+		},
+	}
 }
 
 func downloaderCommand(v *viper.Viper, cfgFile *string) *cobra.Command {
@@ -96,13 +112,16 @@ func upCommand(v *viper.Viper, cfgFile *string) *cobra.Command {
 				"engine", cfg.Engine,
 				"download_dir", cfg.DownloadDir,
 				"poll_interval", cfg.PollInterval.String(),
+				"shutdown_timeout", cfg.ShutdownTimeout.String(),
 				"max_concurrent_tasks", cfg.MaxConcurrentTasks,
 				"seed_enabled", cfg.SeedEnabled,
 				"seed_duration", cfg.SeedDuration.String(),
 				"seed_cache_limit", cfg.SeedCacheLimit,
 			)
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
+			signals := make(chan os.Signal, 2)
+			signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+			defer signal.Stop(signals)
+			ctx, forceCtx := shutdownContexts(signals)
 			if cfg.Token == "" {
 				registered, err := registerDownloaderWithDeviceLogin(ctx, cmd, cfg, *cfgFile)
 				if err != nil {
@@ -114,9 +133,25 @@ func upCommand(v *viper.Viper, cfgFile *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runner.Run(ctx)
+			return runner.RunGraceful(ctx, forceCtx)
 		},
 	}
+}
+
+// shutdownContexts turns the first signal into a drain and the second into an
+// immediate stop.
+func shutdownContexts(signals <-chan os.Signal) (drain context.Context, force context.Context) {
+	drainCtx, startDrain := context.WithCancel(context.Background())
+	forceCtx, forceStop := context.WithCancel(context.Background())
+	go func() {
+		sig := <-signals
+		slog.Info("shutdown requested; finishing in-flight uploads", "signal", sig.String())
+		startDrain()
+		sig = <-signals
+		slog.Warn("second shutdown signal; stopping at once", "signal", sig.String())
+		forceStop()
+	}()
+	return drainCtx, forceCtx
 }
 
 func configCommand(v *viper.Viper, cfgFile *string) *cobra.Command {
@@ -222,7 +257,7 @@ func isPendingDeviceAuthError(err error) bool {
 func registrationHeartbeat(cfg config.Config) client.Heartbeat {
 	engine := normalizeRegistrationEngine(cfg)
 	return client.Heartbeat{
-		Version:            downloader.Version,
+		Version:            buildinfo.Version(),
 		Hostname:           system.DownloaderHostname(),
 		Platform:           runtime.GOOS,
 		Arch:               runtime.GOARCH,

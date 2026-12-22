@@ -1,11 +1,10 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
 import { AuthorizationScope } from '@shared/authorization'
-import { pageSchema } from '@shared/schemas'
-import { requireAdmin } from '../middleware/auth'
-import type { Env } from '../middleware/platform'
+import { opaqueIdSchema, pageSchema } from '@shared/schemas'
 import { notFound } from '../usecases/ports'
 import { getUserQuota, listQuotaOverview } from '../usecases/quota'
 import { authRoute, errorResponse, jsonContent } from './openapi'
+import { createRouter } from './router'
 
 // Quota types are already wire-shaped (timestamps are ISO strings, not Date), so
 // the schemas match the usecase return types directly — no DTO mapper needed.
@@ -22,7 +21,7 @@ const currentStoragePlanSchema = z.object({
 
 const effectiveQuotaSchema = z
   .object({
-    orgId: z.string(),
+    orgId: opaqueIdSchema,
     baseQuota: z.number().int(),
     entitlementQuota: z.number().int(),
     quota: z.number().int(),
@@ -41,30 +40,25 @@ const effectiveQuotaSchema = z
   .openapi('EffectiveQuota')
 
 const quotaOverviewItemSchema = effectiveQuotaSchema
-  .extend({ id: z.string(), orgName: z.string(), orgType: z.string() })
+  .extend({ id: opaqueIdSchema, orgName: z.string(), orgType: z.string() })
   .openapi('QuotaOverviewItem')
 
 const quotaOverviewSchema = pageSchema(quotaOverviewItemSchema, 'QuotaOverview')
 
 const listQuotaOverviewRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.QUOTA_READ], siteRole: 'admin' },
   {
     operationId: 'listQuotaOverview',
     summary: 'List quota overview across all spaces',
     tags: ['Quotas'],
     method: 'get',
     path: '/',
-    middleware: [requireAdmin] as const,
     responses: { 200: jsonContent(quotaOverviewSchema, 'Quota overview') },
   },
 )
 
 const getMyQuotaRoute = authRoute(
-  {
-    access: 'protected',
-    scopes: [AuthorizationScope.QUOTA_READ],
-    minTeamRole: 'viewer',
-  },
+  { scopes: [AuthorizationScope.QUOTA_READ], minTeamRole: 'viewer' },
   {
     operationId: 'getMyQuota',
     summary: "Get the current user's effective quota",
@@ -80,14 +74,14 @@ const getMyQuotaRoute = authRoute(
 
 // Quota overview across all orgs (personal + team), used by the admin dashboard.
 // Per-team entitlement management lives under /api/teams.
-const adminQuotas = new OpenAPIHono<Env>().openapi(listQuotaOverviewRoute, async (c) => {
+const adminQuotas = createRouter().openapi(listQuotaOverviewRoute, async (c) => {
   // The overview returns every space in one shot rather than paging, so the page
   // metadata mirrors the full result.
   const { items, total } = await listQuotaOverview(c.get('deps'))
   return c.json({ items, total, page: 1, pageSize: items.length }, 200)
 })
 
-const userQuotas = new OpenAPIHono<Env>().openapi(getMyQuotaRoute, async (c) => {
+const userQuotas = createRouter().openapi(getMyQuotaRoute, async (c) => {
   const quota = await getUserQuota(c.get('deps'), { userId: c.get('userId')!, orgId: c.get('orgId') ?? undefined })
   if (!quota) throw notFound('No organization found')
   return c.json(quota, 200)

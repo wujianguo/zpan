@@ -11,17 +11,22 @@ import { AdminFormDrawer, AdminFormField, AdminFormLabel } from '@/components/ad
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
-import { createStorage, replaceStorage } from '@/lib/api'
+import { createStorage, patchStorage } from '@/lib/api'
 import { eplistEndpointUrl, findEplistProvider, listEplistEndpoints, listEplistProviders } from '@/lib/eplist'
+import { formLevelError, type ServerFieldMap, setServerFieldError } from '@/lib/form-errors'
 
 const storageFormSchema = z.object({
   provider: z.string(),
   bucket: z.string().min(1),
   endpoint: z.string().url(),
   region: z.string().min(1),
+  accessKey: z.string(),
+  secretKey: z.string(),
+  forcePathStyle: z.boolean(),
+})
+const createStorageFormSchema = storageFormSchema.extend({
   accessKey: z.string().min(1),
   secretKey: z.string().min(1),
-  forcePathStyle: z.boolean(),
 })
 
 type StorageFormValues = z.infer<typeof storageFormSchema>
@@ -34,6 +39,17 @@ const DEFAULT_VALUES: StorageFormValues = {
   accessKey: '',
   secretKey: '',
   forcePathStyle: true,
+}
+
+// Every request field this drawer sends sits under the field of the same name.
+const SERVER_FIELDS: ServerFieldMap<keyof StorageFormValues> = {
+  provider: 'provider',
+  bucket: 'bucket',
+  endpoint: 'endpoint',
+  region: 'region',
+  accessKey: 'accessKey',
+  secretKey: 'secretKey',
+  forcePathStyle: 'forcePathStyle',
 }
 
 const PREVIEW_OBJECT_KEY = 'example-object'
@@ -57,7 +73,7 @@ export function StorageFormDrawer({ open, onOpenChange, storage, onCreated }: St
   })
 
   const form = useForm<StorageFormValues>({
-    resolver: zodResolver(storageFormSchema),
+    resolver: zodResolver(isEditing ? storageFormSchema : createStorageFormSchema),
     defaultValues: DEFAULT_VALUES,
   })
 
@@ -70,7 +86,7 @@ export function StorageFormDrawer({ open, onOpenChange, storage, onCreated }: St
         endpoint: storage.endpoint,
         region: storage.region,
         accessKey: storage.accessKey,
-        secretKey: storage.secretKey,
+        secretKey: '',
         forcePathStyle: storage.forcePathStyle ?? true,
       })
     } else {
@@ -80,17 +96,21 @@ export function StorageFormDrawer({ open, onOpenChange, storage, onCreated }: St
   }, [open, storage, form])
 
   const mutation = useMutation({
-    mutationFn: (values: StorageFormValues) =>
-      isEditing
-        ? replaceStorage(storage.id, {
-            ...values,
-            capacity: storage.capacity,
-            egressCreditBillingEnabled: storage.egressCreditBillingEnabled,
-            egressCreditUnitBytes: storage.egressCreditUnitBytes,
-            egressCreditPerUnit: storage.egressCreditPerUnit,
-            enabled: storage.enabled,
-          })
-        : createStorage(values),
+    mutationFn: (values: StorageFormValues) => {
+      if (!isEditing) return createStorage(values)
+
+      const accessKey = values.accessKey.trim()
+      const secretKey = values.secretKey.trim()
+      return patchStorage(storage.id, {
+        provider: values.provider,
+        bucket: values.bucket,
+        endpoint: values.endpoint,
+        region: values.region,
+        forcePathStyle: values.forcePathStyle,
+        ...(accessKey && accessKey !== storage.accessKey ? { accessKey } : {}),
+        ...(secretKey ? { secretKey } : {}),
+      })
+    },
     onSuccess: (savedStorage) => {
       queryClient.invalidateQueries({ queryKey: ['admin', 'storages'] })
       onOpenChange(false)
@@ -98,9 +118,15 @@ export function StorageFormDrawer({ open, onOpenChange, storage, onCreated }: St
       toast.success(isEditing ? t('admin.storages.updated') : t('admin.storages.created'))
     },
     onError: (err) => {
-      toast.error(err.message)
+      setServerFieldError(form.setError, err, SERVER_FIELDS)
     },
   })
+  const formError = formLevelError(mutation.error, SERVER_FIELDS)
+  const resetMutation = mutation.reset
+
+  useEffect(() => {
+    if (open) resetMutation()
+  }, [open, resetMutation])
 
   function onSubmit(values: StorageFormValues) {
     mutation.mutate(values)
@@ -170,6 +196,7 @@ export function StorageFormDrawer({ open, onOpenChange, storage, onCreated }: St
       title={isEditing ? t('admin.storages.editTitle') : t('admin.storages.addTitle')}
       bodyClassName="grid auto-rows-min content-start gap-4"
       formProps={{ onSubmit: form.handleSubmit(onSubmit) }}
+      error={formError}
       footer={
         <>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -252,7 +279,8 @@ export function StorageFormDrawer({ open, onOpenChange, storage, onCreated }: St
       <AdminFormField
         id="storage-access-key"
         label={t('admin.storages.fieldAccessKey')}
-        required
+        required={!isEditing}
+        help={isEditing ? t('admin.storages.credentialUnchangedHint') : undefined}
         error={form.formState.errors.accessKey?.message}
       >
         <Input {...form.register('accessKey')} placeholder={t('admin.storages.accessKeyPlaceholder')} />
@@ -261,7 +289,8 @@ export function StorageFormDrawer({ open, onOpenChange, storage, onCreated }: St
       <AdminFormField
         id="storage-secret-key"
         label={t('admin.storages.fieldSecretKey')}
-        required
+        required={!isEditing}
+        help={isEditing ? t('admin.storages.credentialUnchangedHint') : undefined}
         error={form.formState.errors.secretKey?.message}
       >
         {(controlProps) => (

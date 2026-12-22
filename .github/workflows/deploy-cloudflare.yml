@@ -1,302 +1,195 @@
 name: Deploy to Cloudflare Workers
 
-# Triggered by the top-level Deploy dispatcher (.github/workflows/deploy.yml)
-# when CF secrets are configured. Manual runs via the Actions UI also
-# supported.
 on:
   workflow_call:
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release tag to deploy (e.g. v2.1.0). Leave empty for latest.'
-        required: false
 
-# Prevent overlapping deployments.
+# Manual and push-triggered runs share the same production lock.
 concurrency:
-  group: deploy-cloudflare
+  group: zpan-production
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  deploy:
-    name: Deploy
+  quality:
+    name: Quality
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Disable upstream-only workflows
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for workflow in ci.yml release.yml; do
-            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/$workflow/disable" 2>/dev/null && \
-              echo "Disabled $workflow" || echo "$workflow already disabled"
-          done
-
-      - name: Check required secrets
-        env:
-          HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
-          HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
-        run: |
-          if [ "$HAS_TOKEN" != "true" ] || [ "$HAS_ACCOUNT" != "true" ]; then
-            echo "::error::Missing required secrets. Go to Settings → Secrets and variables → Actions and add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID."
-            exit 1
-          fi
-
-      - name: Resolve release tag
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            TAG="$INPUT_VERSION"
-          else
-            TAG=$(gh api repos/saltbo/zpan/releases/latest --jq '.tag_name')
-          fi
-          if [ -z "$TAG" ]; then
-            echo "::error::No release found in saltbo/zpan"
-            exit 1
-          fi
-          echo "version=$TAG" >> "$GITHUB_OUTPUT"
-          echo "### 🚀 Deploying $TAG" >> "$GITHUB_STEP_SUMMARY"
-
       - uses: actions/checkout@v6
-        with:
-          repository: saltbo/zpan
-          ref: ${{ steps.release.outputs.version }}
-
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: pnpm
-
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: cmd/go.mod
+          cache-dependency-path: cmd/go.sum
       - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm lint:arch
+      - run: pnpm lint:http
+      - run: pnpm lint:spec
+      - run: pnpm typecheck
+      - run: pnpm openapi:client:check
 
-      - name: Ensure D1 database exists
-        id: d1
+  tests:
+    name: Tests / ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - backend-unit
+          - frontend-unit
+          - backend-integration-http
+          - backend-integration-data
+          - cloudflare-contract
+          - cloudflare-isolated
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: mkdir -p dist
+      - name: Run tests against local fixtures
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          DB_ID=$(pnpm exec wrangler d1 list --json | jq -r '.[] | select(.name == "zpan-db") | .uuid')
-          if [ -z "$DB_ID" ]; then
-            # wrangler d1 create does not support --json; parse the TOML snippet it prints.
-            DB_ID=$(pnpm exec wrangler d1 create zpan-db | awk -F'"' '/database_id/{print $2; exit}')
-            echo "Created D1 database: $DB_ID"
-          else
-            echo "Reusing D1 database: $DB_ID"
-          fi
-          if [ -z "$DB_ID" ]; then
-            echo "::error::Failed to obtain D1 database UUID"
-            exit 1
-          fi
-          echo "id=$DB_ID" >> "$GITHUB_OUTPUT"
+          TEST_PROJECT: ${{ matrix.project }}
+        run: pnpm exec vitest run --project "$TEST_PROJECT" --silent=passed-only
 
-      - name: Ensure Queue exists
+  e2e:
+    name: Cloudflare desktop / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run browser suite against local Workers and fake storage
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          E2E_RUNTIME: cf
+          E2E_SHARD: ${{ matrix.shard }}
+        run: pnpm e2e --project=desktop --shard="$E2E_SHARD/4"
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: zpan-browser-failure-${{ matrix.shard }}
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  downloader:
+    name: Downloader gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: cmd
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: cmd/go.mod
+          cache-dependency-path: cmd/go.sum
+      - name: Check Go formatting
+        run: test -z "$(gofmt -l .)"
+      - run: go fix -diff ./...
+      - name: Install test engines
+        working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y aria2 qbittorrent-nox
+      - run: bash scripts/test-coverage.sh
+
+  deploy:
+    name: Build, migrate and deploy production
+    needs: [quality, tests, e2e, downloader]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ZPAN_APP_COMMIT: ${{ github.sha }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      # Build the triggering fork commit, never upstream latest.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Select reviewed production configuration and source version
         run: |
-          OUTPUT=$(pnpm exec wrangler queues create zpan-archive-jobs 2>&1) || true
-          if echo "$OUTPUT" | grep -q "already taken"; then
-            echo "Queue already exists, skipping"
-          elif echo "$OUTPUT" | grep -q "ERROR"; then
-            echo "$OUTPUT"
-            exit 1
-          else
-            echo "Created queue: zpan-archive-jobs"
-          fi
-
-      # Avatars are self-hosted in R2 on Workers (the PUBLIC_IMAGES binding). Provision the
-      # bucket so the binding resolves, expose its managed public URL, and pin it to
-      # PUBLIC_IMAGES_URL so prod serves avatars straight from R2 (zero Worker egress);
-      # without the secret the app falls back to its own /api/avatar-blobs route.
-      - name: Ensure R2 public-images bucket exists
-        env:
-          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          EXISTS=$(curl -sf \
-            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/r2/buckets" \
-            -H "Authorization: Bearer $CF_API_TOKEN" \
-            | jq -r '.result.buckets[]? | select(.name == "zpan-public-images") | .name')
-          if [ -z "$EXISTS" ]; then
-            curl -sf -X POST \
-              "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/r2/buckets" \
-              -H "Authorization: Bearer $CF_API_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d '{"name": "zpan-public-images"}' > /dev/null
-            echo "Created R2 bucket: zpan-public-images"
-          else
-            echo "Reusing R2 bucket: zpan-public-images"
-          fi
-
-      - name: Enable R2 managed public URL + capture
-        id: r2
-        env:
-          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          # Idempotent: PUT enabled=true — CF returns the same pub-<hash>.r2.dev
-          # on every call once enabled.
-          curl -sf -X PUT \
-            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/r2/buckets/zpan-public-images/domains/managed" \
-            -H "Authorization: Bearer $CF_API_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d '{"enabled": true}' > /dev/null
-
-          DOMAIN=$(curl -sf \
-            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/r2/buckets/zpan-public-images/domains/managed" \
-            -H "Authorization: Bearer $CF_API_TOKEN" | jq -r '.result.domain')
-
-          if [ -z "$DOMAIN" ] || [ "$DOMAIN" = "null" ]; then
-            echo "::error::Failed to retrieve R2 managed public domain. Make sure CLOUDFLARE_API_TOKEN has 'R2 Storage: Edit' scope."
-            exit 1
-          fi
-          echo "url=https://$DOMAIN" >> "$GITHUB_OUTPUT"
-          echo "R2 public URL: https://$DOMAIN"
-
-      - name: Set PUBLIC_IMAGES_URL (always upsert — R2 domain is stable)
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          echo "${{ steps.r2.outputs.url }}" | pnpm exec wrangler secret put PUBLIC_IMAGES_URL
-          echo "Set PUBLIC_IMAGES_URL = ${{ steps.r2.outputs.url }}"
-
-      - name: Patch wrangler.toml with D1 database ID
-        run: sed -i "s/database_id = \"[^\"]*\"/database_id = \"${{ steps.d1.outputs.id }}\"/" wrangler.toml
-
-      - name: Limit Cloudflare cron triggers
-        run: |
-          node <<'NODE'
-          const fs = require('node:fs')
-
-          const path = 'wrangler.toml'
-          const disabled = new Set(['0 */12 * * *', '10 * * * *'])
-          const source = fs.readFileSync(path, 'utf8')
-          const sections = [...source.matchAll(/^\[([^\]]+)\]\s*$/gm)]
-          const triggers = sections.filter((match) => match[1] === 'triggers')
-          if (triggers.length !== 1) {
-            throw new Error(`Expected one top-level [triggers] section, found ${triggers.length}`)
-          }
-
-          const start = triggers[0].index + triggers[0][0].length
-          const nextSection = sections.find((match) => match.index > triggers[0].index)
-          const end = nextSection?.index ?? source.length
-          const section = source.slice(start, end)
-          const assignments = [...section.matchAll(/^\s*crons\s*=\s*(\[[^\n]*\])\s*$/gm)]
-          if (assignments.length !== 1) {
-            throw new Error(`Expected one single-line crons array in [triggers], found ${assignments.length}`)
-          }
-
-          let crons
-          try {
-            crons = JSON.parse(assignments[0][1])
-          } catch (error) {
-            throw new Error(`Unable to parse [triggers].crons: ${error.message}`)
-          }
-          if (!Array.isArray(crons) || crons.some((cron) => typeof cron !== 'string')) {
-            throw new Error('[triggers].crons must be an array of strings')
-          }
-
-          for (const cron of disabled) {
-            const occurrences = crons.filter((entry) => entry === cron).length
-            if (occurrences > 1) {
-              throw new Error(`Disabled cron ${cron} appears ${occurrences} times`)
-            }
-          }
-          const updatedCrons = crons.filter((cron) => !disabled.has(cron))
-          if (updatedCrons.some((cron) => disabled.has(cron))) {
-            throw new Error('Failed to remove disabled Cloudflare cron triggers')
-          }
-          // Cloudflare's five-trigger quota applies account-wide. Keep this
-          // Worker at four so another existing Worker can retain one trigger.
-          if (updatedCrons.length > 4) {
-            throw new Error(`Cloudflare account budget allows 4 ZPan cron triggers, found ${updatedCrons.length}`)
-          }
-
-          const changed = updatedCrons.length !== crons.length
-          if (changed) {
-            const assignmentStart = start + assignments[0].index
-            const arrayStart = assignmentStart + assignments[0][0].indexOf(assignments[0][1])
-            const arrayEnd = arrayStart + assignments[0][1].length
-            const updated = source.slice(0, arrayStart) + JSON.stringify(updatedCrons) + source.slice(arrayEnd)
-            fs.writeFileSync(path, updated)
-            console.log(`Removed disabled Cloudflare crons: ${[...disabled].join(', ')}`)
-          } else {
-            console.log('Disabled Cloudflare crons already absent')
-          }
-          console.log(`ZPan Cloudflare cron trigger count: ${updatedCrons.length}`)
-          NODE
-
-      - name: Set BETTER_AUTH_SECRET (first deploy only)
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          USER_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
-        run: |
-          EXISTS=$(pnpm exec wrangler secret list --format json | jq -r '.[] | select(.name == "BETTER_AUTH_SECRET") | .name')
-          if [ -n "$USER_SECRET" ]; then
-            echo "$USER_SECRET" | pnpm exec wrangler secret put BETTER_AUTH_SECRET
-            echo "Set BETTER_AUTH_SECRET from GitHub secret"
-          elif [ -z "$EXISTS" ]; then
-            openssl rand -base64 32 | pnpm exec wrangler secret put BETTER_AUTH_SECRET
-            echo "Auto-generated BETTER_AUTH_SECRET"
-          else
-            echo "BETTER_AUTH_SECRET already set, skipping"
-          fi
-
-      # vite build runs the @cloudflare/vite-plugin, which writes the deploy
-      # config (dist/zpan/wrangler.json) that the subsequent wrangler deploy
-      # consumes: it resolves the assets directory to dist/client and inlines
-      # build-time defines. Must run after the D1 id patch so the generated
-      # config carries the real database_id. ZPAN_APP_VERSION sidesteps a git
-      # describe on the shallow tag checkout.
-      - name: Build
-        env:
-          ZPAN_APP_VERSION: ${{ steps.release.outputs.version }}
-          ZPAN_APP_COMMIT: ${{ github.sha }}
+          cp deploy/cloudflare/production.toml wrangler.toml
+          python3 deploy/cloudflare/production.py marker
+          echo "ZPAN_APP_VERSION=$(jq -r .version deploy/cloudflare/upstream.json)" >> "$GITHUB_ENV"
+      - name: Build locked source
         run: pnpm build
-
-      - name: Deploy
+      - name: Validate Worker deployment before touching the database
+        run: pnpm exec wrangler deploy --dry-run
+      - name: Save D1 recovery point and verify existing resources
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm run deploy
-
-      - name: Clear WebDAV domain readiness
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: python3 deploy/cloudflare/production.py preflight
+      - name: Persist recovery metadata before migration
+        uses: actions/upload-artifact@v6
+        with:
+          name: zpan-before-${{ github.run_id }}
+          path: .production-recovery/before.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+      - name: Apply upstream migrations to the existing database
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: pnpm exec wrangler d1 migrations apply DB --remote --config wrangler.toml
+      - name: Deploy the built Worker and assets
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: pnpm exec wrangler deploy 2>&1 | tee .production-recovery/wrangler-deploy.log
+      - name: Verify deployed source, resources and public authentication boundaries
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          pnpm exec wrangler d1 execute zpan-db --remote --command \
-            "INSERT INTO system_options (key, value) VALUES ('webdav_verified_origin', ''), ('webdav_verified_at', ''), ('webdav_verification_error', '') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-
-      - name: Reconcile fixed WebDAV domain
-        id: webdav
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          for attempt in 1 2 3 4 5 6; do
+            if python3 deploy/cloudflare/production.py postflight; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
+      - name: Save deployment evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: zpan-production-${{ github.run_id }}
+          path: .production-recovery/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Publish source and deployment summary
         run: |
-          OUTPUT=$(node scripts/sync-cloudflare-webdav.mjs)
-          echo "$OUTPUT"
-          printf '%s\n' "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Record WebDAV domain readiness
-        if: steps.webdav.outputs.origin != ''
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          WEBDAV_ORIGIN: ${{ steps.webdav.outputs.origin }}
-        run: |
-          if [[ ! "$WEBDAV_ORIGIN" =~ ^https://[A-Za-z0-9.-]+$ ]]; then
-            echo "::error::Invalid WebDAV origin returned by deployment sync"
-            exit 1
-          fi
-          VERIFIED_AT=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')
-          pnpm exec wrangler d1 execute zpan-db --remote --command \
-            "INSERT INTO system_options (key, value) VALUES ('webdav_verified_origin', '$WEBDAV_ORIGIN'), ('webdav_verified_at', '$VERIFIED_AT'), ('webdav_verification_error', '') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-          echo "WebDAV readiness recorded for $WEBDAV_ORIGIN" >> "$GITHUB_STEP_SUMMARY"
+          echo '### ZPan production deployment' >> "$GITHUB_STEP_SUMMARY"
+          jq '{tag, commit, deploymentCommit}' public/deployment.json >> "$GITHUB_STEP_SUMMARY"
+          jq '.deployment' .production-recovery/after.json >> "$GITHUB_STEP_SUMMARY"
+          echo 'Public smoke checks passed. No private files or secret values were read.' >> "$GITHUB_STEP_SUMMARY"

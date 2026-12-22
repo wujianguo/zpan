@@ -1,3 +1,4 @@
+import { zodResolver } from '@hookform/resolvers/zod'
 import { DirType } from '@shared/constants'
 import type {
   DownloadTask,
@@ -8,7 +9,7 @@ import type {
   StorageObject,
 } from '@shared/types'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, useNavigate, useSearch } from '@tanstack/react-router'
 import {
   type ColumnDef,
   type ColumnOrderState,
@@ -48,7 +49,6 @@ import {
   XCircle,
 } from 'lucide-react'
 import {
-  type FormEvent,
   type KeyboardEvent,
   type DragEvent as ReactDragEvent,
   type ReactNode,
@@ -58,8 +58,11 @@ import {
   useRef,
   useState,
 } from 'react'
+import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
+import { z } from 'zod'
+import { ActorIdentity } from '@/components/actor-identity'
 import { useFilesQuery } from '@/components/files/hooks/use-files-query'
 import { PageHeader } from '@/components/layout/page-header'
 import { Button } from '@/components/ui/button'
@@ -88,9 +91,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useUrlText } from '@/hooks/use-url-text'
+import { useDownloadTasksLive } from '@/hooks/useDownloadTasksLive'
 import { useInfiniteScroll } from '@/hooks/useInfiniteScroll'
 import { useServerEventSubscription } from '@/hooks/useServerEvents'
 import {
+  ApiError,
   createDownloadTask,
   getDownloadTask,
   listDownloadTaskEvents,
@@ -98,9 +104,36 @@ import {
   runDownloadTaskAction,
 } from '@/lib/api'
 import { DOWNLOAD_TASKS_QUERY_KEY, type DownloadTaskChange, syncDownloadTaskChange } from '@/lib/download-task-cache'
+import { formLevelError, type ServerFieldMap, setServerFieldError } from '@/lib/form-errors'
+import { enumParam, textParam } from '@/lib/list-search'
 import { cn } from '@/lib/utils'
 
+const FILTERABLE_STATUSES = [
+  'queued',
+  'downloading',
+  'uploading',
+  'suspended',
+  'paused',
+  'interrupted',
+  'completed',
+  'failed',
+  'canceled',
+] as const satisfies readonly DownloadTaskStatus[]
+
+const DETAIL_TAB_IDS = ['overview', 'trackers', 'peers', 'files', 'events'] as const
+
+export const downloadsSearchSchema = z.object({
+  status: enumParam(FILTERABLE_STATUSES),
+  category: textParam,
+  tag: textParam,
+  task: textParam,
+  tab: enumParam(DETAIL_TAB_IDS),
+})
+
+type DownloadsSearch = z.infer<typeof downloadsSearchSchema>
+
 export const Route = createFileRoute('/_authenticated/downloads/')({
+  validateSearch: downloadsSearchSchema,
   component: DownloadsPage,
 })
 
@@ -110,19 +143,11 @@ const PAUSABLE_STATUSES = new Set<DownloadTaskStatus>(['queued', 'assigned', 'do
 const DEFAULT_COLUMN_ORDER = ['select', 'source', 'status', 'progress', 'eta', 'category', 'tags']
 const STATUS_FILTERS: Array<{ value: DownloadTaskStatus | 'all'; labelKey: string }> = [
   { value: 'all', labelKey: 'downloads.statusFilter.all' },
-  { value: 'queued', labelKey: 'downloads.status.queued' },
-  { value: 'downloading', labelKey: 'downloads.status.downloading' },
-  { value: 'uploading', labelKey: 'downloads.status.uploading' },
-  { value: 'suspended', labelKey: 'downloads.status.suspended' },
-  { value: 'paused', labelKey: 'downloads.status.paused' },
-  { value: 'interrupted', labelKey: 'downloads.status.interrupted' },
-  { value: 'completed', labelKey: 'downloads.status.completed' },
-  { value: 'failed', labelKey: 'downloads.status.failed' },
-  { value: 'canceled', labelKey: 'downloads.status.canceled' },
+  ...FILTERABLE_STATUSES.map((value) => ({ value, labelKey: `downloads.status.${value}` })),
 ]
 type DownloadTaskDisplayStatus = DownloadTaskStatus | 'seeding'
 type DownloadTaskPhase = NonNullable<NonNullable<DownloadTask['status']['runtime']>['phase']>
-type DetailTab = 'overview' | 'trackers' | 'peers' | 'files' | 'events'
+type DetailTab = (typeof DETAIL_TAB_IDS)[number]
 type PanelDragState = { startY: number; startDetailHeight: number; containerHeight: number }
 type PendingTaskAction = { tasks: DownloadTaskListItem[]; action: DownloadTaskAction }
 type DetailTableColumn<T> = {
@@ -163,32 +188,23 @@ const DETAIL_TABS: Array<{ id: DetailTab; labelKey: string; icon: ReactNode }> =
 export function DownloadsPage() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
-  const [sourceType, setSourceType] = useState<'http' | 'magnet' | 'torrent_url'>('http')
-  const [uri, setUri] = useState('')
-  const [targetFolder, setTargetFolder] = useState('')
-  const [name, setName] = useState('')
-  const [category, setCategory] = useState('')
-  const [tagsInput, setTagsInput] = useState('')
-  const [filterCategory, setFilterCategory] = useState('')
-  const [filterTag, setFilterTag] = useState('')
-  const [filterStatus, setFilterStatus] = useState<DownloadTaskStatus | 'all'>('all')
+  const navigate = useNavigate({ from: Route.fullPath })
+  const filters = useSearch({ from: '/_authenticated/downloads/' })
   const [createOpen, setCreateOpen] = useState(false)
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
   const [columnOrder, setColumnOrder] = useState<ColumnOrderState>(DEFAULT_COLUMN_ORDER)
   const [columnSizing, setColumnSizing] = useState<ColumnSizingState>({})
   const [draggedColumnId, setDraggedColumnId] = useState<string | null>(null)
   const [pendingTaskAction, setPendingTaskAction] = useState<PendingTaskAction | null>(null)
-  const [detailTab, setDetailTab] = useState<DetailTab>('overview')
   const [detailHeight, setDetailHeight] = useState(DETAIL_MIN_HEIGHT)
   const [detailHeightCustomized, setDetailHeightCustomized] = useState(false)
   const [panelDrag, setPanelDrag] = useState<PanelDragState | null>(null)
   const panelsRef = useRef<HTMLDivElement>(null)
   const tableFrameRef = useRef<HTMLElement>(null)
   const [tableFrameWidth, setTableFrameWidth] = useState(0)
-  const categoryFilterValue = filterCategory.trim() || undefined
-  const tagFilterValue = filterTag.trim() || undefined
-  const statusFilterValue = filterStatus === 'all' ? undefined : filterStatus
+  const categoryFilterValue = filters.category?.trim() || undefined
+  const tagFilterValue = filters.tag?.trim() || undefined
+  const statusFilterValue = filters.status
   const queryKey = useMemo(
     () => [...QUERY_KEY, statusFilterValue ?? '', categoryFilterValue ?? '', tagFilterValue ?? ''] as const,
     [categoryFilterValue, statusFilterValue, tagFilterValue],
@@ -253,6 +269,7 @@ export function DownloadsPage() {
     const change = data as DownloadTaskChange
     void syncDownloadTaskChange(queryClient, change)
   })
+  useDownloadTasksLive()
 
   useEffect(() => {
     if (!panelDrag) return
@@ -282,45 +299,24 @@ export function DownloadsPage() {
     }
   }, [panelDrag])
 
-  const createMutation = useMutation({
-    mutationFn: createDownloadTask,
-    onSuccess: () => {
-      setUri('')
-      setName('')
-      setTargetFolder('')
-      setCategory('')
-      setTagsInput('')
-      setCreateOpen(false)
-      queryClient.invalidateQueries({ queryKey: QUERY_KEY })
-      toast.success(t('downloads.createSuccess'))
-    },
-    onError: (err) => toast.error(err.message),
-  })
-
   const actionMutation = useMutation({
     mutationFn: async ({ tasks, action }: { tasks: DownloadTaskListItem[]; action: DownloadTaskAction }) => {
       const actionable = tasks.filter((task) => taskActions(task).includes(action))
       await Promise.all(actionable.map((task) => runDownloadTaskAction(task.id, action)))
       return { action, count: actionable.length }
     },
-    onSuccess: ({ action }) => {
-      if (action === 'delete') setRowSelection({})
+    onSuccess: ({ action }, { tasks }) => {
+      if (action === 'delete') {
+        setRowSelection({})
+        if (tasks.some((task) => task.id === filters.task)) {
+          navigate({ to: '/downloads', search: (prev) => ({ ...prev, task: undefined }), replace: true })
+        }
+      }
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
       toast.success(t('downloads.actionSuccess'))
     },
     onError: (err) => toast.error(err.message),
   })
-
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    createMutation.mutate({
-      source: { type: sourceType, uri: uri.trim() },
-      targetFolder: targetFolder.trim(),
-      name: name.trim() || undefined,
-      category: category.trim() || undefined,
-      tags: parseTagsInput(tagsInput),
-    })
-  }
 
   function handleTaskAction(task: DownloadTaskListItem, action: DownloadTaskAction) {
     requestTaskAction({ tasks: [task], action })
@@ -390,13 +386,37 @@ export function DownloadsPage() {
     enableRowSelection: true,
     columnResizeMode: 'onChange',
   })
-  const selectedListItem = tasks.find((task) => task.id === selectedTaskId) ?? tasks[0] ?? null
-  const activeSelectedTaskId = selectedListItem?.id ?? null
+  // The task named in the link is opened even when it is not on a loaded page.
+  const activeSelectedTaskId = filters.task ?? tasks[0]?.id ?? null
+  const detailTab = filters.tab ?? 'overview'
   const selectedTaskQuery = useQuery({
     queryKey: ['download-task', activeSelectedTaskId],
     queryFn: () => getDownloadTask(activeSelectedTaskId as string),
     enabled: activeSelectedTaskId !== null,
+    // A missing task stays missing; retrying only delays falling back to the list.
+    retry: (failureCount, error) => !isNotFound(error) && failureCount < 3,
   })
+  const linkedTaskMissing = filters.task !== undefined && isNotFound(selectedTaskQuery.error)
+
+  useEffect(() => {
+    if (linkedTaskMissing) {
+      navigate({ to: '/downloads', search: (prev) => ({ ...prev, task: undefined }), replace: true })
+    }
+  }, [linkedTaskMissing, navigate])
+
+  function selectTask(taskId: string) {
+    if (taskId === filters.task) return
+    navigate({ to: '/downloads', search: (prev) => ({ ...prev, task: taskId }) })
+  }
+
+  function changeDetailTab(tab: DetailTab) {
+    // Switching tabs replaces the entry, so back returns to the previous task.
+    navigate({
+      to: '/downloads',
+      search: (prev) => ({ ...prev, tab: tab === 'overview' ? undefined : tab }),
+      replace: true,
+    })
+  }
   const selectedTasks = table.getSelectedRowModel().rows.map((row) => row.original)
 
   function handlePanelResizeStart(event: ReactPointerEvent<HTMLButtonElement>) {
@@ -431,12 +451,20 @@ export function DownloadsPage() {
               />
             )}
             <DownloadFilters
-              status={filterStatus}
-              category={filterCategory}
-              tag={filterTag}
-              onStatusChange={setFilterStatus}
-              onCategoryChange={setFilterCategory}
-              onTagChange={setFilterTag}
+              filters={filters}
+              onChange={(next, replace) =>
+                navigate({
+                  to: '/downloads',
+                  // A new filter drops the selected task, which may no longer be listed.
+                  search: {
+                    status: next.status,
+                    category: next.category || undefined,
+                    tag: next.tag || undefined,
+                    tab: filters.tab,
+                  },
+                  replace,
+                })
+              }
             />
             <Button type="button" onClick={() => setCreateOpen(true)}>
               <Plus className="size-4" />
@@ -446,107 +474,7 @@ export function DownloadsPage() {
         }
       />
 
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t('downloads.createTitle')}</DialogTitle>
-          </DialogHeader>
-          <form className="space-y-5" onSubmit={handleSubmit}>
-            <div className="space-y-2">
-              <Label htmlFor="download-source-type">{t('downloads.sourceType')}</Label>
-              <ToggleGroup
-                id="download-source-type"
-                type="single"
-                variant="outline"
-                value={sourceType}
-                onValueChange={(value) => value && setSourceType(value as typeof sourceType)}
-                className="grid w-full grid-cols-3"
-              >
-                <ToggleGroupItem value="http" className="h-14 flex-col gap-1 px-2">
-                  <LinkIcon className="size-4" />
-                  <span className="text-xs">{t('downloads.sourceTypes.http')}</span>
-                </ToggleGroupItem>
-                <ToggleGroupItem value="magnet" className="h-14 flex-col gap-1 px-2">
-                  <Magnet className="size-4" />
-                  <span className="text-xs">{t('downloads.sourceTypes.magnet')}</span>
-                </ToggleGroupItem>
-                <ToggleGroupItem value="torrent_url" className="h-14 flex-col gap-1 px-2">
-                  <FileDown className="size-4" />
-                  <span className="text-xs">{t('downloads.sourceTypes.torrentUrl')}</span>
-                </ToggleGroupItem>
-              </ToggleGroup>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="download-uri">{t('downloads.uri')}</Label>
-              <Textarea
-                id="download-uri"
-                value={uri}
-                onChange={(event) => setUri(event.target.value)}
-                placeholder={t('downloads.uriPlaceholder')}
-                className="min-h-28 resize-y font-mono text-sm"
-                required
-              />
-            </div>
-
-            <div className="grid gap-4 rounded-md border bg-muted/30 p-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="download-target" className="flex items-center gap-2">
-                  <FolderInput className="size-4 text-muted-foreground" />
-                  {t('downloads.targetFolder')}
-                </Label>
-                <FolderPicker value={targetFolder} onChange={setTargetFolder} />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="download-name" className="flex items-center gap-2">
-                  <FileDown className="size-4 text-muted-foreground" />
-                  {t('downloads.name')}
-                </Label>
-                <Input
-                  id="download-name"
-                  value={name}
-                  onChange={(event) => setName(event.target.value)}
-                  placeholder={t('downloads.namePlaceholder')}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="download-category" className="flex items-center gap-2">
-                  <Tag className="size-4 text-muted-foreground" />
-                  {t('downloads.category')}
-                </Label>
-                <Input
-                  id="download-category"
-                  value={category}
-                  onChange={(event) => setCategory(event.target.value)}
-                  placeholder={t('downloads.categoryPlaceholder')}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="download-tags" className="flex items-center gap-2">
-                  <Tag className="size-4 text-muted-foreground" />
-                  {t('downloads.tags')}
-                </Label>
-                <Input
-                  id="download-tags"
-                  value={tagsInput}
-                  onChange={(event) => setTagsInput(event.target.value)}
-                  placeholder={t('downloads.tagsPlaceholder')}
-                />
-              </div>
-            </div>
-
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
-                {t('common.cancel')}
-              </Button>
-              <Button type="submit" disabled={createMutation.isPending || !uri.trim()}>
-                <Plus className="size-4" />
-                {t('downloads.start')}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <CreateDownloadTaskDialog open={createOpen} onOpenChange={setCreateOpen} />
 
       <Dialog open={!!pendingTaskAction} onOpenChange={(open) => !open && setPendingTaskAction(null)}>
         <DialogContent className="sm:max-w-md">
@@ -620,7 +548,7 @@ export function DownloadsPage() {
                   row={row}
                   selected={row.original.id === activeSelectedTaskId}
                   actionPending={actionMutation.isPending}
-                  onSelect={() => setSelectedTaskId(row.original.id)}
+                  onSelect={() => selectTask(row.original.id)}
                   onPrimaryAction={() => handlePrimaryTaskAction(row.original)}
                   onAction={(action) => handleTaskAction(row.original, action)}
                 />
@@ -654,7 +582,7 @@ export function DownloadsPage() {
             task={selectedTaskQuery.data ?? null}
             loading={selectedTaskQuery.isLoading}
             tab={detailTab}
-            onTabChange={setDetailTab}
+            onTabChange={changeDetailTab}
           />
         </section>
       </div>
@@ -662,23 +590,25 @@ export function DownloadsPage() {
   )
 }
 
+function isNotFound(error: unknown) {
+  return error instanceof ApiError && error.status === 404
+}
+
 function DownloadFilters({
-  status,
-  category,
-  tag,
-  onStatusChange,
-  onCategoryChange,
-  onTagChange,
+  filters,
+  onChange,
 }: {
-  status: DownloadTaskStatus | 'all'
-  category: string
-  tag: string
-  onStatusChange: (value: DownloadTaskStatus | 'all') => void
-  onCategoryChange: (value: string) => void
-  onTagChange: (value: string) => void
+  filters: DownloadsSearch
+  // Typing replaces the history entry, so back does not step through each keystroke.
+  onChange: (next: DownloadsSearch, replace: boolean) => void
 }) {
   const { t } = useTranslation()
-  const active = status !== 'all' || Boolean(category || tag)
+  const status = filters.status ?? 'all'
+  const [category, setCategory] = useUrlText(filters.category ?? '', (value) =>
+    onChange({ ...filters, category: value }, true),
+  )
+  const [tag, setTag] = useUrlText(filters.tag ?? '', (value) => onChange({ ...filters, tag: value }, true))
+  const active = status !== 'all' || Boolean(filters.category || filters.tag)
 
   return (
     <Popover>
@@ -693,7 +623,12 @@ function DownloadFilters({
           <Label htmlFor="download-filter-status" className="text-xs">
             {t('downloads.table.status')}
           </Label>
-          <Select value={status} onValueChange={(value) => onStatusChange(value as DownloadTaskStatus | 'all')}>
+          <Select
+            value={status}
+            onValueChange={(value) =>
+              onChange({ ...filters, status: downloadsSearchSchema.shape.status.parse(value) }, false)
+            }
+          >
             <SelectTrigger id="download-filter-status" size="sm" className="w-full">
               <SelectValue />
             </SelectTrigger>
@@ -713,7 +648,7 @@ function DownloadFilters({
           <Input
             id="download-filter-category"
             value={category}
-            onChange={(event) => onCategoryChange(event.target.value)}
+            onChange={(event) => setCategory(event.target.value)}
             placeholder={t('downloads.filterCategory')}
             className="h-8"
           />
@@ -725,23 +660,13 @@ function DownloadFilters({
           <Input
             id="download-filter-tag"
             value={tag}
-            onChange={(event) => onTagChange(event.target.value)}
+            onChange={(event) => setTag(event.target.value)}
             placeholder={t('downloads.filterTag')}
             className="h-8"
           />
         </div>
         {active && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="w-full"
-            onClick={() => {
-              onStatusChange('all')
-              onCategoryChange('')
-              onTagChange('')
-            }}
-          >
+          <Button type="button" variant="ghost" size="sm" className="w-full" onClick={() => onChange({}, false)}>
             {t('common.clear')}
           </Button>
         )}
@@ -761,6 +686,7 @@ function DownloadTableHead({
   onDragStart: (columnId: string | null) => void
   onDrop: (columnId: string) => void
 }) {
+  const { t } = useTranslation()
   const reorderable = isReorderableColumn(header.column.id)
 
   function handleDrop(event: ReactDragEvent<HTMLTableCellElement>) {
@@ -807,7 +733,7 @@ function DownloadTableHead({
       {canResize && (
         <button
           type="button"
-          aria-label="Resize column"
+          aria-label={t('common.resizeColumn')}
           className="absolute top-1 right-0 bottom-1 w-1 cursor-col-resize rounded-full bg-transparent hover:bg-primary/40 active:bg-primary/50"
           onClick={(event) => event.stopPropagation()}
           onMouseDown={header.getResizeHandler()}
@@ -1456,6 +1382,14 @@ function OverviewPanel({ task }: { task: DownloadTask }) {
       </div>
 
       <div className="grid gap-x-5 gap-y-2 text-xs sm:grid-cols-2 xl:grid-cols-4">
+        <InspectorField
+          label={t('downloads.detail.requestedBy')}
+          value={<ActorIdentity actor={task.requestedBy} compact />}
+        />
+        <InspectorField
+          label={t('downloads.detail.executingDevice')}
+          value={<ActorIdentity actor={task.status.assignment?.executor} compact />}
+        />
         <InspectorField label={t('downloads.detail.progress')} value={`${progress.overall}%`} />
         <InspectorField label={t('downloads.detail.engine')} value={detail?.engine || t('downloads.unknown')} />
         <InspectorField label={t('downloads.detail.phase')} value={formatPhase(detail?.phase, t)} />
@@ -1707,6 +1641,7 @@ function ResizableDetailTable<T>({
   rows: T[]
   rowKey: (row: T) => string
 }) {
+  const { t } = useTranslation()
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>(() =>
     Object.fromEntries(columns.map((column) => [column.id, column.width])),
   )
@@ -1750,7 +1685,7 @@ function ResizableDetailTable<T>({
               <span className="block truncate">{column.label}</span>
               <button
                 type="button"
-                aria-label="Resize column"
+                aria-label={t('common.resizeColumn')}
                 className="absolute top-1 right-0 bottom-1 w-1 cursor-col-resize rounded-full bg-transparent hover:bg-primary/40 active:bg-primary/50"
                 onPointerDown={(event) => handleResizeStart(column, event)}
               />
@@ -1914,7 +1849,7 @@ function InspectorMetric({ icon, label, value }: { icon: ReactNode; label: strin
   )
 }
 
-function InspectorField({ label, value }: { label: string; value: string }) {
+function InspectorField({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="min-w-0">
       <div className="text-xs text-muted-foreground">{label}</div>
@@ -2086,4 +2021,208 @@ function formatDuration(seconds: number | null | undefined) {
   if (minutes < 60) return `${minutes}m ${seconds % 60}s`
   const hours = Math.floor(minutes / 60)
   return `${hours}h ${minutes % 60}m`
+}
+
+type DownloadSourceType = 'http' | 'magnet' | 'torrent_url'
+
+function createDownloadTaskFormSchema(t: (key: string) => string) {
+  return z
+    .object({
+      sourceType: z.enum(['http', 'magnet', 'torrent_url']),
+      uri: z.string().trim().min(1, t('downloads.uriRequired')),
+      targetFolder: z.string(),
+      name: z.string(),
+      category: z.string(),
+      tags: z.string(),
+    })
+    .superRefine((values, ctx) => {
+      if (!values.uri) return
+      if (values.sourceType === 'magnet') {
+        if (!/^magnet:\?/i.test(values.uri)) {
+          ctx.addIssue({ code: 'custom', path: ['uri'], message: t('downloads.uriMagnetInvalid') })
+        }
+        return
+      }
+      if (!isHttpUrl(values.uri)) {
+        ctx.addIssue({ code: 'custom', path: ['uri'], message: t('downloads.uriUrlInvalid') })
+      }
+    })
+}
+
+type CreateDownloadTaskFormValues = z.infer<ReturnType<typeof createDownloadTaskFormSchema>>
+
+const EMPTY_CREATE_DOWNLOAD_TASK_FORM: CreateDownloadTaskFormValues = {
+  sourceType: 'http',
+  uri: '',
+  targetFolder: '',
+  name: '',
+  category: '',
+  tags: '',
+}
+
+function isHttpUrl(value: string) {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+// Only the link field shows an error of its own; the rest stay above the submit button.
+const CREATE_TASK_SERVER_FIELDS: ServerFieldMap<keyof CreateDownloadTaskFormValues> = { 'source.uri': 'uri' }
+
+function CreateDownloadTaskDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const form = useForm<CreateDownloadTaskFormValues>({
+    resolver: zodResolver(createDownloadTaskFormSchema(t)),
+    defaultValues: EMPTY_CREATE_DOWNLOAD_TASK_FORM,
+  })
+  const sourceType = form.watch('sourceType')
+  const targetFolder = form.watch('targetFolder')
+  const uriError = form.formState.errors.uri?.message
+
+  const createMutation = useMutation({
+    mutationFn: createDownloadTask,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: QUERY_KEY })
+      toast.success(t('downloads.createSuccess'))
+      handleOpenChange(false)
+    },
+    onError: (err) => {
+      setServerFieldError(form.setError, err, CREATE_TASK_SERVER_FIELDS)
+    },
+  })
+  const formError = formLevelError(createMutation.error, CREATE_TASK_SERVER_FIELDS)
+
+  function handleOpenChange(nextOpen: boolean) {
+    onOpenChange(nextOpen)
+    if (!nextOpen) {
+      form.reset(EMPTY_CREATE_DOWNLOAD_TASK_FORM)
+      createMutation.reset()
+    }
+  }
+
+  const handleSubmit = form.handleSubmit((values) => {
+    createMutation.mutate({
+      source: { type: values.sourceType, uri: values.uri },
+      targetFolder: values.targetFolder.trim(),
+      name: values.name.trim() || undefined,
+      category: values.category.trim() || undefined,
+      tags: parseTagsInput(values.tags),
+    })
+  })
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{t('downloads.createTitle')}</DialogTitle>
+        </DialogHeader>
+        <form className="space-y-5" onSubmit={handleSubmit} noValidate>
+          <div className="space-y-2">
+            <Label htmlFor="download-source-type">{t('downloads.sourceType')}</Label>
+            <ToggleGroup
+              id="download-source-type"
+              type="single"
+              variant="outline"
+              value={sourceType}
+              onValueChange={(value) => {
+                if (!value) return
+                form.setValue('sourceType', value as DownloadSourceType, { shouldDirty: true })
+                if (form.formState.isSubmitted) void form.trigger('uri')
+              }}
+              className="grid w-full grid-cols-3"
+            >
+              <ToggleGroupItem value="http" className="h-14 flex-col gap-1 px-2">
+                <LinkIcon className="size-4" />
+                <span className="text-xs">{t('downloads.sourceTypes.http')}</span>
+              </ToggleGroupItem>
+              <ToggleGroupItem value="magnet" className="h-14 flex-col gap-1 px-2">
+                <Magnet className="size-4" />
+                <span className="text-xs">{t('downloads.sourceTypes.magnet')}</span>
+              </ToggleGroupItem>
+              <ToggleGroupItem value="torrent_url" className="h-14 flex-col gap-1 px-2">
+                <FileDown className="size-4" />
+                <span className="text-xs">{t('downloads.sourceTypes.torrentUrl')}</span>
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="download-uri">{t('downloads.uri')}</Label>
+            <Textarea
+              id="download-uri"
+              {...form.register('uri')}
+              placeholder={t('downloads.uriPlaceholder')}
+              className="min-h-28 resize-y font-mono text-sm"
+              aria-invalid={uriError ? true : undefined}
+              aria-describedby={uriError ? 'download-uri-error' : undefined}
+              aria-required
+            />
+            {uriError && (
+              <p id="download-uri-error" className="text-xs text-destructive">
+                {uriError}
+              </p>
+            )}
+          </div>
+
+          <div className="grid gap-4 rounded-md border bg-muted/30 p-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor="download-target" className="flex items-center gap-2">
+                <FolderInput className="size-4 text-muted-foreground" />
+                {t('downloads.targetFolder')}
+              </Label>
+              <FolderPicker
+                value={targetFolder}
+                onChange={(path) => form.setValue('targetFolder', path, { shouldDirty: true })}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="download-name" className="flex items-center gap-2">
+                <FileDown className="size-4 text-muted-foreground" />
+                {t('downloads.name')}
+              </Label>
+              <Input id="download-name" {...form.register('name')} placeholder={t('downloads.namePlaceholder')} />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="download-category" className="flex items-center gap-2">
+                <Tag className="size-4 text-muted-foreground" />
+                {t('downloads.category')}
+              </Label>
+              <Input
+                id="download-category"
+                {...form.register('category')}
+                placeholder={t('downloads.categoryPlaceholder')}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="download-tags" className="flex items-center gap-2">
+                <Tag className="size-4 text-muted-foreground" />
+                {t('downloads.tags')}
+              </Label>
+              <Input id="download-tags" {...form.register('tags')} placeholder={t('downloads.tagsPlaceholder')} />
+            </div>
+          </div>
+
+          {formError && (
+            <p role="alert" className="text-sm text-destructive">
+              {formError}
+            </p>
+          )}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button type="submit" disabled={createMutation.isPending || !form.formState.isDirty}>
+              <Plus className="size-4" />
+              {createMutation.isPending ? t('common.loading') : t('downloads.start')}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
 }

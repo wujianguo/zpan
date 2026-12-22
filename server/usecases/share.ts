@@ -13,10 +13,13 @@ import { createHmac } from 'node:crypto'
 import { DirType } from '@shared/constants'
 import type { CreateShareRequest, ShareObjectsResponse } from '@shared/schemas/share'
 import { isAccessibleByUser } from '../domain/share'
+import { escapeHtml } from '../lib/html'
 import { verifyPassword as verifyPasswordHash } from '../lib/password'
 import type { Platform } from '../platform/interface'
 import { type SaveToDriveDeps, saveShareToDrive } from './object'
+import { findMissingParentFolder } from './parent-folder'
 import {
+  type ActorIdentity,
   AppError,
   badRequest,
   CreateShareError,
@@ -456,7 +459,7 @@ export type ListSharesParams = {
   box: 'received' | 'sent' | undefined
   pageSize: number
   status?: string
-  fixedOrgId?: string | null
+  boundOrgId?: string | null
   after?: { createdAt: Date; id: string }
 }
 
@@ -465,10 +468,10 @@ export async function listShares(deps: ShareDeps, params: ListSharesParams) {
 
   if (box === 'received') {
     const email = await deps.share.getUserEmail(userId)
-    return deps.share.listReceivedForApi(userId, email, { pageSize, orgId: params.fixedOrgId ?? undefined, after })
+    return deps.share.listReceivedForApi(userId, email, { pageSize, orgId: params.boundOrgId ?? undefined, after })
   }
 
-  return deps.share.listForApi(userId, { pageSize, status, orgId: params.fixedOrgId ?? undefined, after })
+  return deps.share.listForApi(userId, { pageSize, status, orgId: params.boundOrgId ?? undefined, after })
 }
 
 // ─── POST / — create a share (notify + activity; map create errors) ──────────
@@ -564,7 +567,7 @@ export async function createShare(
 export type SetSharePrivacyParams = {
   token: string
   userId: string
-  fixedOrgId?: string | null
+  boundOrgId?: string | null
   private: boolean
 }
 
@@ -578,7 +581,7 @@ export async function setSharePrivacy(deps: ShareDeps, params: SetSharePrivacyPa
   }
 
   const { share, recipients } = resolved
-  if (params.fixedOrgId && share.orgId !== params.fixedOrgId) return { ok: false, error: forbidden() }
+  if (params.boundOrgId && share.orgId !== params.boundOrgId) return { ok: false, error: forbidden() }
   if (share.creatorId !== userId) return { ok: false, error: forbidden() }
   if (share.kind !== 'landing' || recipients.length > 0) {
     return {
@@ -598,7 +601,7 @@ export function listPublicProfileShares(deps: ShareDeps, username: string, now =
 
 // ─── PUT /:token/status — revoke (ownership-scoped) ──────────────────────────
 
-export type RevokeShareParams = { token: string; userId: string; fixedOrgId?: string | null; now?: Date }
+export type RevokeShareParams = { token: string; userId: string; boundOrgId?: string | null; now?: Date }
 
 export type RevokeShareOutcome = { ok: true; dto: ShareViewerDto | ShareCreatorDto } | { ok: false; error: AppError }
 
@@ -613,7 +616,7 @@ export async function revokeShare(deps: ShareDeps, params: RevokeShareParams): P
   // to shares), so this path stays revocable.
   const resolved = await deps.share.resolveByToken(token)
   if (resolved.status === 'not_found' || resolved.status === 'revoked') return { ok: false, error: notFound() }
-  if (params.fixedOrgId && resolved.share.orgId !== params.fixedOrgId) return { ok: false, error: forbidden() }
+  if (params.boundOrgId && resolved.share.orgId !== params.boundOrgId) return { ok: false, error: forbidden() }
   if (resolved.share.creatorId !== userId) return { ok: false, error: forbidden() }
 
   // Race-safe: revokeByToken scopes the UPDATE to (token, creatorId). An
@@ -637,9 +640,10 @@ export type SaveShareParams = {
   token: string
   currentUserId: string
   targetOrgId: string
-  fixedTargetOrgId?: string | null
+  boundTargetOrgId?: string | null
   targetParent: string
   accessCookie: string | undefined
+  createdBy: ActorIdentity
 }
 
 export type SaveShareOutcome =
@@ -667,13 +671,21 @@ export async function saveShare(deps: ShareDeps, params: SaveShareParams): Promi
   if (checkAccessGate(share.passwordHash, recipients, currentUserId, accessCookie) === 'password_required')
     return { ok: false, error: passwordRequired('Authentication required for password-protected share') }
 
-  if (params.fixedTargetOrgId && targetOrgId !== params.fixedTargetOrgId) return { ok: false, error: forbidden() }
+  if (params.boundTargetOrgId && targetOrgId !== params.boundTargetOrgId) return { ok: false, error: forbidden() }
   if (!(await deps.org.canWriteToOrg(currentUserId, targetOrgId))) return { ok: false, error: forbidden() }
+  const missingParent = await findMissingParentFolder(deps, { orgId: targetOrgId, parent: targetParent })
+  if (missingParent) return { ok: false, error: missingParent }
 
   const totalBytes = await deps.share.computeSourceBytes(matter)
   if (!(await deps.share.hasQuotaForBytes(targetOrgId, totalBytes))) return { ok: false, error: quotaExceeded() }
 
-  const result = await saveShareToDrive(deps, { matter, currentUserId, targetOrgId, targetParent })
+  const result = await saveShareToDrive(deps, {
+    matter,
+    currentUserId,
+    targetOrgId,
+    targetParent,
+    createdBy: params.createdBy,
+  })
   return { ok: true, result }
 }
 
@@ -691,14 +703,17 @@ async function sendShareEmail(
   opts: { to: string; creatorName: string; matterName: string; url: string; expiresAt: Date | null },
 ): Promise<void> {
   const expiryLine = opts.expiresAt ? `<p>This share expires on ${opts.expiresAt.toISOString().split('T')[0]}.</p>` : ''
+  const creatorName = escapeHtml(opts.creatorName)
+  const matterName = escapeHtml(opts.matterName)
+  const url = escapeHtml(opts.url)
   await deps.email.send(platform, {
     to: opts.to,
-    subject: `${opts.creatorName} shared "${opts.matterName}" with you`,
+    subject: 'A ZPan item was shared with you',
     html: `
-      <h2>${opts.creatorName} shared a file with you</h2>
-      <p><strong>${opts.matterName}</strong> is now available.</p>
+      <h2>${creatorName} shared a file with you</h2>
+      <p><strong>${matterName}</strong> is now available.</p>
       ${expiryLine}
-      <p><a href="${opts.url}">Open share</a></p>
+      <p><a href="${url}">Open share</a></p>
     `,
   })
 }

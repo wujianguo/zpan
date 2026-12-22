@@ -1,11 +1,16 @@
 import {
+  BRANDING_STYLE_OPTIONS,
   BRANDING_THEME_PRESETS,
   type BrandingConfig,
+  type BrandingStyle,
+  type BrandingStyleOption,
   type BrandingThemeConfig,
   type BrandingThemeValues,
+  DEFAULT_BRANDING_STYLE,
 } from '@shared/types'
 import { createContext, type ReactNode, useContext, useEffect, useState } from 'react'
 import { siteConfigQueryKey, useSiteConfig } from '@/hooks/use-site-config'
+import { DARK_PRIMARY_FOREGROUND, darkThemeColor } from './dark-theme'
 
 export const brandingQueryKey = siteConfigQueryKey
 
@@ -24,6 +29,7 @@ const defaultBranding: BrandingConfig = {
     preset: 'default',
     custom: null,
     configured: false,
+    style: DEFAULT_BRANDING_STYLE,
   },
 }
 
@@ -69,14 +75,30 @@ function applyTheme(values: BrandingThemeValues | null, dark: boolean) {
   for (const variable of THEME_VARIABLES) root.style.removeProperty(variable)
   if (!values) return
 
-  root.style.setProperty('--zpan-theme-primary', values.primary_color)
-  root.style.setProperty('--zpan-theme-primary-foreground', values.primary_foreground)
-  root.style.setProperty('--zpan-theme-ring', values.ring_color)
+  root.style.setProperty('--zpan-theme-primary', dark ? darkThemeColor(values.primary_color) : values.primary_color)
+  root.style.setProperty('--zpan-theme-primary-foreground', dark ? DARK_PRIMARY_FOREGROUND : values.primary_foreground)
+  root.style.setProperty('--zpan-theme-ring', dark ? darkThemeColor(values.ring_color) : values.ring_color)
   root.style.setProperty(
     '--zpan-theme-sidebar-accent',
     dark ? themedDarkAccent(values.sidebar_accent_color) : values.sidebar_accent_color,
   )
   root.style.setProperty('--zpan-theme-canvas', dark ? themedDarkValue(values.canvas_color) : values.canvas_color)
+}
+
+/** The `data-zpan-<option>` attributes that carry the style levels, for <html> or a preview container. */
+export function brandingStyleAttributes(style: BrandingStyle): Record<string, string> {
+  return Object.fromEntries(BRANDING_STYLE_OPTIONS.map((option) => [styleAttribute(option), style[option]]))
+}
+
+function styleAttribute(option: BrandingStyleOption) {
+  return `data-zpan-${option.replaceAll('_', '-')}`
+}
+
+function applyStyle(style: BrandingStyle | null) {
+  const root = document.documentElement
+  for (const option of BRANDING_STYLE_OPTIONS) root.removeAttribute(styleAttribute(option))
+  if (!style) return
+  for (const [name, value] of Object.entries(brandingStyleAttributes(style))) root.setAttribute(name, value)
 }
 
 function effectiveThemeValues(theme: BrandingThemeConfig) {
@@ -104,6 +126,12 @@ function BrandingEffects({ branding }: { branding: BrandingConfig }) {
     return () => applyTheme(null, false)
   }, [theme, dark])
 
+  const { radius, button, depth, signin_background, wordmark } = theme.style
+  useEffect(() => {
+    applyStyle({ radius, button, depth, signin_background, wordmark })
+    return () => applyStyle(null)
+  }, [radius, button, depth, signin_background, wordmark])
+
   return null
 }
 
@@ -128,6 +156,7 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
               }
             : null,
           configured: data.branding.theme.configured,
+          style: data.branding.theme.style,
         },
       }
     : defaultBranding

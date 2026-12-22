@@ -1,5 +1,6 @@
 import { SignupMode } from '@shared/constants'
 import { describe, expect, it } from 'vitest'
+import { absoluteAuthCallbackURL } from '@/lib/auth-callback'
 import { isCredentialLoginMethod } from '@/lib/last-login-method'
 
 // SignIn is a React rendering component. The project has no jsdom or
@@ -84,15 +85,31 @@ describe('SignIn — sign-up link visibility', () => {
   })
 })
 
-// ---------------------------------------------------------------------------
-// OAuth callback URL used for social sign-in
-// ---------------------------------------------------------------------------
+const PREVIEW_ORIGIN = 'https://feat-x402-paid-agent-uploads-zpan.saltbo.workers.dev'
 
-const SIGN_IN_CALLBACK_URL = '/files'
+function emailSignInCallbackURL(redirectTo: string | null): string {
+  return redirectTo ?? '/files'
+}
 
-describe('SignIn — OAuth and form callback URL', () => {
-  it('callback URL for sign-in is "/files"', () => {
-    expect(SIGN_IN_CALLBACK_URL).toBe('/files')
+function oauthCallbackURL(redirectTo: string | null): string {
+  return absoluteAuthCallbackURL(redirectTo ?? '/files', PREVIEW_ORIGIN)
+}
+
+describe('SignIn — default callback URL', () => {
+  it('passes the relative /files callback to the email/username sign-in', () => {
+    expect(emailSignInCallbackURL(null)).toBe('/files')
+    expect(emailSignInCallbackURL('/device?user_code=ABCD')).toBe('/device?user_code=ABCD')
+  })
+
+  it('keeps the absolute current-origin URL for the OAuth redirect', () => {
+    expect(oauthCallbackURL(null)).toBe(`${PREVIEW_ORIGIN}/files`)
+  })
+
+  it('never carries a host or an encoded path slash into the email callback', () => {
+    const emailCallback = emailSignInCallbackURL(null)
+
+    expect(emailCallback).not.toMatch(/https?:\/\//)
+    expect(emailCallback).not.toContain('%252F')
   })
 })
 

@@ -1,5 +1,7 @@
+import { eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import { createInviteRepo } from '../../adapters/repos/invite.js'
+import * as authSchema from '../../db/auth-schema.js'
 import { adminHeaders, authedHeaders, createTestApp } from '../../test/setup.js'
 
 // ─── Admin routes ─────────────────────────────────────────────────────────────
@@ -42,11 +44,10 @@ describe('Admin Invite Codes API — GET /', () => {
     const headers = await adminHeaders(app)
     const res = await app.request('/api/site/invite-codes', { headers })
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { items: unknown[]; total: number; page: number; pageSize: number }
-    expect(body).toEqual({ items: [], total: 0, page: 1, pageSize: 20 })
+    expect(await res.json()).toEqual({ items: [], nextPageToken: null })
   })
 
-  it('returns created codes with correct total [spec: invite-codes/list]', async () => {
+  it('returns created codes without a next page token', async () => {
     const { app } = await createTestApp()
     const headers = await adminHeaders(app)
 
@@ -58,12 +59,12 @@ describe('Admin Invite Codes API — GET /', () => {
 
     const res = await app.request('/api/site/invite-codes', { headers })
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { items: unknown[]; total: number }
-    expect(body.total).toBe(3)
+    const body = (await res.json()) as { items: unknown[]; nextPageToken: string | null }
     expect(body.items).toHaveLength(3)
+    expect(body.nextPageToken).toBeNull()
   })
 
-  it('paginates with page and pageSize query params', async () => {
+  it('follows next page tokens through every code exactly once [spec: invite-codes/list]', async () => {
     const { app } = await createTestApp()
     const headers = await adminHeaders(app)
 
@@ -73,11 +74,40 @@ describe('Admin Invite Codes API — GET /', () => {
       body: JSON.stringify({ count: 5 }),
     })
 
-    const res = await app.request('/api/site/invite-codes?page=2&pageSize=3', { headers })
-    expect(res.status).toBe(200)
-    const body = (await res.json()) as { items: unknown[]; total: number }
-    expect(body.total).toBe(5)
-    expect(body.items).toHaveLength(2)
+    const ids: string[] = []
+    const sizes: number[] = []
+    let token: string | null = null
+    for (let i = 0; i < 5; i++) {
+      const query = new URLSearchParams({ pageSize: '2' })
+      if (token) query.set('pageToken', token)
+      const res = await app.request(`/api/site/invite-codes?${query}`, { headers })
+      expect(res.status).toBe(200)
+      const body = (await res.json()) as { items: Array<{ id: string }>; nextPageToken: string | null }
+      sizes.push(body.items.length)
+      ids.push(...body.items.map((item) => item.id))
+      token = body.nextPageToken
+      if (!token) break
+    }
+    expect(sizes).toEqual([2, 2, 1])
+    expect(new Set(ids).size).toBe(5)
+  })
+
+  it('rejects a tampered page token and one reused with another page size', async () => {
+    const { app } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await app.request('/api/site/invite-codes', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ count: 3 }),
+    })
+    const first = await app.request('/api/site/invite-codes?pageSize=2', { headers })
+    const { nextPageToken } = (await first.json()) as { nextPageToken: string }
+
+    const tampered = await app.request(`/api/site/invite-codes?pageSize=2&pageToken=${nextPageToken}x`, { headers })
+    expect(tampered.status).toBe(400)
+    const resized = await app.request(`/api/site/invite-codes?pageSize=1&pageToken=${nextPageToken}`, { headers })
+    expect(resized.status).toBe(400)
+    expect(await resized.json()).toMatchObject({ error: { details: [{ reason: 'INVALID_PAGE_TOKEN' }] } })
   })
 })
 
@@ -201,7 +231,7 @@ describe('Public Invite Codes API — POST /validate', () => {
     const res = await app.request('/api/site/invite-codes/validations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: 'NOSUCHCD' }),
+      body: JSON.stringify({ code: 'NOSUCHCOD1' }),
     })
     expect(res.status).toBe(200)
     const body = (await res.json()) as { valid: boolean; error?: string }
@@ -259,17 +289,17 @@ describe('Public Invite Codes API — POST /validate', () => {
     expect(res.status).toBe(400)
   })
 
-  it('returns 400 when code contains lowercase letters', async () => {
+  it('returns 400 when code contains punctuation', async () => {
     const { app } = await createTestApp()
     const res = await app.request('/api/site/invite-codes/validations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: 'abcd1234' }),
+      body: JSON.stringify({ code: 'ABCD_12345' }),
     })
     expect(res.status).toBe(400)
   })
 
-  it('returns 400 when code is fewer than 8 characters', async () => {
+  it('returns 400 when code is fewer than 10 characters', async () => {
     const { app } = await createTestApp()
     const res = await app.request('/api/site/invite-codes/validations', {
       method: 'POST',
@@ -279,12 +309,12 @@ describe('Public Invite Codes API — POST /validate', () => {
     expect(res.status).toBe(400)
   })
 
-  it('returns 400 when code is more than 8 characters', async () => {
+  it('returns 400 when code is more than 10 characters', async () => {
     const { app } = await createTestApp()
     const res = await app.request('/api/site/invite-codes/validations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: 'ABCD12345' }),
+      body: JSON.stringify({ code: 'ABCD1234567' }),
     })
     expect(res.status).toBe(400)
   })
@@ -300,5 +330,33 @@ describe('Public Invite Codes API — POST /validate', () => {
       body: JSON.stringify({ code: row.code }),
     })
     expect(res.status).toBe(200)
+  })
+})
+
+describe('Admin Invite Codes API — redeeming user', () => {
+  it('names the redeeming user and omits them once deleted [spec: invite-codes/list-redeemer]', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await adminHeaders(app)
+    await authedHeaders(app, 'redeemer@example.com')
+    const [redeemer] = await db.select().from(authSchema.user).where(eq(authSchema.user.email, 'redeemer@example.com'))
+
+    const repo = createInviteRepo(db)
+    const [kept, orphaned, unused] = await repo.generate('admin-1', 3)
+    await repo.redeem(kept.code, redeemer.id)
+    await repo.redeem(orphaned.code, 'deleted-user-id')
+
+    const res = await app.request('/api/site/invite-codes', { headers })
+    expect(res.status).toBe(200)
+    const { items } = (await res.json()) as { items: Array<Record<string, unknown>> }
+    const byId = new Map(items.map((item) => [item.id, item]))
+
+    expect(byId.get(kept.id)).toMatchObject({
+      usedBy: redeemer.id,
+      usedByUser: { name: 'Test User', email: 'redeemer@example.com' },
+    })
+    expect(byId.get(orphaned.id)).toMatchObject({ usedBy: 'deleted-user-id' })
+    expect(byId.get(orphaned.id)).not.toHaveProperty('usedByUser')
+    expect(byId.get(unused.id)).toMatchObject({ usedBy: null })
+    expect(byId.get(unused.id)).not.toHaveProperty('usedByUser')
   })
 })

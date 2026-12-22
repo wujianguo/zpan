@@ -6,7 +6,7 @@ export const ApiKeyTemplate = {
   IHOST: 'ihost',
   WEBDAV: 'webdav',
   REMOTE_DOWNLOAD: 'remote-download',
-  AGENT: 'agent',
+  STREMTHRU: 'stremthru',
 } as const
 
 export type ApiKeyTemplate = (typeof ApiKeyTemplate)[keyof typeof ApiKeyTemplate]
@@ -60,59 +60,68 @@ export const REMOTE_DOWNLOAD_API_KEY_PERMISSIONS = {
   ]),
 } satisfies ApiKeyPermissions
 
-export const AGENT_GRANTABLE_API_KEY_SCOPES = [
-  AuthorizationScope.OBJECTS_READ,
-  AuthorizationScope.OBJECTS_CREATE,
-  AuthorizationScope.OBJECTS_UPDATE,
-  AuthorizationScope.OBJECTS_DELETE,
-  AuthorizationScope.SHARES_READ,
-  AuthorizationScope.SHARES_CREATE,
-  AuthorizationScope.SHARES_DELETE,
-  AuthorizationScope.QUOTA_READ,
-  AuthorizationScope.STORAGE_USAGE_READ,
-] as const
-
-export const AGENT_API_KEY_PERMISSIONS = scopePermissions(AGENT_GRANTABLE_API_KEY_SCOPES)
-
-export const AgentApiKeyShortcut = {
-  READER: 'reader',
-  FILE_MANAGER: 'file-manager',
-  PUBLISHER: 'publisher',
-} as const
-
-export type AgentApiKeyShortcut = (typeof AgentApiKeyShortcut)[keyof typeof AgentApiKeyShortcut]
-
-export const AGENT_API_KEY_SHORTCUT_SCOPES = {
-  [AgentApiKeyShortcut.READER]: [
-    AuthorizationScope.OBJECTS_READ,
-    AuthorizationScope.SHARES_READ,
-    AuthorizationScope.QUOTA_READ,
-    AuthorizationScope.STORAGE_USAGE_READ,
-  ],
-  [AgentApiKeyShortcut.FILE_MANAGER]: [
-    AuthorizationScope.OBJECTS_READ,
-    AuthorizationScope.OBJECTS_CREATE,
-    AuthorizationScope.OBJECTS_UPDATE,
-    AuthorizationScope.OBJECTS_DELETE,
-    AuthorizationScope.SHARES_READ,
-    AuthorizationScope.QUOTA_READ,
-    AuthorizationScope.STORAGE_USAGE_READ,
-  ],
-  [AgentApiKeyShortcut.PUBLISHER]: [
-    AuthorizationScope.OBJECTS_READ,
-    AuthorizationScope.SHARES_READ,
-    AuthorizationScope.SHARES_CREATE,
-    AuthorizationScope.SHARES_DELETE,
-    AuthorizationScope.QUOTA_READ,
-    AuthorizationScope.STORAGE_USAGE_READ,
-  ],
-} as const satisfies Record<AgentApiKeyShortcut, readonly AuthorizationScope[]>
+// A StremThru key lives in third-party addon configuration, so it carries no
+// ZPan API scope at all: only the /stremthru Store API accepts it, verified by
+// its template.
+export const STREMTHRU_API_KEY_PERMISSIONS = { stremthru: ['store'] } satisfies ApiKeyPermissions
 
 export const API_KEY_TEMPLATE_PERMISSIONS = {
   [ApiKeyTemplate.IHOST]: IHOST_API_KEY_PERMISSIONS,
   [ApiKeyTemplate.WEBDAV]: WEBDAV_API_KEY_PERMISSIONS,
   [ApiKeyTemplate.REMOTE_DOWNLOAD]: REMOTE_DOWNLOAD_API_KEY_PERMISSIONS,
-  [ApiKeyTemplate.AGENT]: AGENT_API_KEY_PERMISSIONS,
+  [ApiKeyTemplate.STREMTHRU]: STREMTHRU_API_KEY_PERMISSIONS,
 } satisfies Record<ApiKeyTemplate, ApiKeyPermissions>
 
 export const API_KEY_TEMPLATES = Object.values(ApiKeyTemplate)
+
+const LEGACY_PERMISSION_SCOPES: Record<string, Record<string, AuthorizationScope[]>> = {
+  ihost: { upload: [AuthorizationScope.IMAGES_UPLOAD] },
+  webdav: {
+    read: [AuthorizationScope.OBJECTS_READ],
+    write: [AuthorizationScope.OBJECTS_CREATE, AuthorizationScope.OBJECTS_UPDATE, AuthorizationScope.OBJECTS_DELETE],
+  },
+  remoteDownload: {
+    read: [AuthorizationScope.DOWNLOAD_TASKS_READ],
+    create: [AuthorizationScope.DOWNLOAD_TASKS_CREATE],
+    cancel: [AuthorizationScope.DOWNLOAD_TASKS_CANCEL],
+  },
+}
+
+export function canonicalizeApiKeyPermissions(input: ApiKeyPermissions): ApiKeyPermissions {
+  const scopes = new Set<string>()
+  for (const [resource, actions] of Object.entries(input)) {
+    if (!Array.isArray(actions)) continue
+    for (const action of actions) {
+      if (typeof action !== 'string') continue
+      const legacyScopes = LEGACY_PERMISSION_SCOPES[resource]?.[action]
+      if (legacyScopes) {
+        for (const scope of legacyScopes) scopes.add(scope)
+        continue
+      }
+      scopes.add(`${resource}:${action}`)
+    }
+  }
+
+  const permissions: ApiKeyPermissions = {}
+  for (const scope of [...scopes].sort()) {
+    const separator = scope.indexOf(':')
+    if (separator <= 0) continue
+    const resource = scope.slice(0, separator)
+    const action = scope.slice(separator + 1)
+    permissions[resource] = [...(permissions[resource] ?? []), action]
+  }
+  return permissions
+}
+
+export function serializeApiKeyPermissions(input: ApiKeyPermissions): string {
+  const sorted: Record<string, unknown> = {}
+  for (const resource of Object.keys(input).sort()) {
+    const actions: unknown = input[resource]
+    if (!Array.isArray(actions)) {
+      sorted[resource] = actions
+      continue
+    }
+    sorted[resource] = [...new Set(actions.filter((action): action is string => typeof action === 'string'))].sort()
+  }
+  return JSON.stringify(sorted)
+}

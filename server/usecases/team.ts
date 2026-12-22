@@ -16,13 +16,18 @@
 //     failure outward unchanged so the http layer maps {status} directly.
 
 import type { Platform } from '../platform/interface'
+import { resolveAuditActorProfiles } from './audit-actors'
 import {
+  type AgentInfoGateway,
+  type AuditActorDirectory,
   type AuditEventWithUser,
   type AuditRepo,
   type EntitlementResult,
   type ImageUpload,
   type ImageUploadResult,
   type InviteLinkInfo,
+  type KeysetPage,
+  type KeysetPageOpts,
   LOGO_PREFIX,
   type OrgRepo,
   type PendingInvitation,
@@ -39,6 +44,8 @@ export type TeamDeps = {
   teamInvites: TeamInviteRepo
   org: OrgRepo
   audit: AuditRepo
+  auditActorDirectory: AuditActorDirectory
+  agentInfo: AgentInfoGateway
   imageUpload: ImageUpload
   userAdmin: UserAdminRepo
 }
@@ -101,20 +108,23 @@ export async function joinTeam(
 // user may read a *personal* org's feed (personal orgs are public to auth users).
 // A non-member of a non-personal org is forbidden.
 export type ListActivityOutcome =
-  | { ok: true; result: { items: AuditEventWithUser[]; total: number } }
+  | { ok: true; result: KeysetPage<AuditEventWithUser> }
   | { ok: false; reason: 'forbidden' }
 
 export async function listActivity(
-  deps: Pick<TeamDeps, 'org' | 'audit'>,
-  params: { teamId: string; userId: string; page: number; pageSize: number },
+  deps: Pick<TeamDeps, 'org' | 'audit' | 'auditActorDirectory' | 'agentInfo'>,
+  params: KeysetPageOpts & { teamId: string; userId: string },
 ): Promise<ListActivityOutcome> {
-  const { teamId, userId, page, pageSize } = params
+  const { teamId, userId, pageSize, after } = params
   const role = await deps.org.getMemberRole(teamId, userId)
   if (role === null && !(await deps.org.isPersonalOrg(teamId))) {
     return { ok: false, reason: 'forbidden' }
   }
-  const result = await deps.audit.list(teamId, { page, pageSize })
-  return { ok: true, result }
+  const result = await deps.audit.list(teamId, { pageSize, after })
+  return {
+    ok: true,
+    result: { ...result, items: await resolveAuditActorProfiles(deps, result.items) },
+  }
 }
 
 // ─── User-facing: org logo ───────────────────────────────────────────────────
@@ -160,8 +170,8 @@ export async function deleteTeamLogo(
 
 // ─── Admin: team listing / detail ────────────────────────────────────────────
 
-export function listTeams(deps: Pick<TeamDeps, 'teams'>): Promise<{ items: TeamSummary[]; total: number }> {
-  return deps.teams.listTeams().then((items) => ({ items, total: items.length }))
+export function listTeams(deps: Pick<TeamDeps, 'teams'>, opts: KeysetPageOpts): Promise<KeysetPage<TeamSummary>> {
+  return deps.teams.listTeams(opts)
 }
 
 export function getTeam(deps: Pick<TeamDeps, 'teams'>, orgId: string): Promise<TeamSummary | null> {

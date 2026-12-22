@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { BRANDING_STYLE_LEVELS } from '../types'
 
 export const signupModeSchema = z.enum(['open', 'invite_only', 'closed']).openapi('SignupMode')
 export const captchaProviderSchema = z
@@ -17,6 +18,16 @@ export const brandingThemeValuesSchema = z
   })
   .openapi('BrandingThemeValues')
 
+export const brandingStyleSchema = z
+  .object({
+    radius: z.enum(BRANDING_STYLE_LEVELS.radius),
+    button: z.enum(BRANDING_STYLE_LEVELS.button),
+    depth: z.enum(BRANDING_STYLE_LEVELS.depth),
+    signin_background: z.enum(BRANDING_STYLE_LEVELS.signin_background),
+    wordmark: z.enum(BRANDING_STYLE_LEVELS.wordmark),
+  })
+  .openapi('BrandingStyle')
+
 export const siteBrandingSchema = z
   .object({
     logoUrl: z.string().nullable(),
@@ -28,6 +39,7 @@ export const siteBrandingSchema = z
       preset: brandingThemePresetSchema,
       custom: brandingThemeValuesSchema.nullable(),
       configured: z.boolean(),
+      style: brandingStyleSchema,
     }),
   })
   .openapi('SiteBranding')
@@ -57,30 +69,33 @@ export const siteConfigSchema = z
       captcha: publicCaptchaSchema,
       providers: z.array(publicAuthProviderSchema),
     }),
-    services: z.object({ webdav: z.object({ enabled: z.boolean(), url: z.string() }) }),
+    services: z.object({
+      archive: z.object({ enabled: z.boolean() }).optional(),
+      webdav: z.object({ enabled: z.boolean(), url: z.string() }),
+    }),
   })
   .openapi('SiteConfig')
 
-const publicOriginSchema = z
-  .url()
-  .refine((value) => {
-    const url = new URL(value)
-    return (
-      (url.protocol === 'http:' || url.protocol === 'https:') &&
-      url.username === '' &&
-      url.password === '' &&
-      url.pathname === '/' &&
-      url.search === '' &&
-      url.hash === ''
-    )
-  }, 'Public URL must be an HTTP or HTTPS origin without a path, query, or fragment')
-  .openapi('PublicOrigin')
+// True for an HTTP or HTTPS origin with nothing after it. It never throws, so a
+// schema can run it on any string, including one that is not a URL at all.
+export function isPublicOrigin(value: string): boolean {
+  if (!URL.canParse(value)) return false
+  const url = new URL(value)
+  return (
+    (url.protocol === 'http:' || url.protocol === 'https:') &&
+    url.username === '' &&
+    url.password === '' &&
+    url.pathname === '/' &&
+    url.search === '' &&
+    url.hash === ''
+  )
+}
 
 export const siteIdentitySettingsSchema = z
   .object({
     name: z.string().min(1),
     description: z.string(),
-    publicUrl: publicOriginSchema,
+    publicUrl: z.url().describe('The configured public origin, or the request origin when none is configured'),
   })
   .openapi('SiteIdentitySettings')
 
@@ -287,6 +302,14 @@ export const imageDomainProviderResponseSchema = z
   })
   .openapi('ImageDomainProviderResponse')
 
+export const imageDomainProviderSaveResultSchema = z
+  .object({
+    success: z.literal(true),
+    // A product message when the old provider's setup could not be removed and needs manual cleanup.
+    warning: z.string().nullable(),
+  })
+  .openapi('ImageDomainProviderSaveResult')
+
 export const siteSettingsSchema = z
   .object({
     identity: siteIdentitySettingsSchema,
@@ -297,7 +320,20 @@ export const siteSettingsSchema = z
   })
   .openapi('SiteSettings')
 
-export const updateSiteIdentitySchema = siteIdentitySettingsSchema
+export const updateSiteIdentitySchema = z
+  .object({
+    name: z.string().min(1),
+    description: z.string(),
+    publicUrl: z
+      .string()
+      .trim()
+      .refine(
+        (value) => value === '' || isPublicOrigin(value),
+        'Public URL must be an HTTP or HTTPS origin without a path, query, or fragment',
+      )
+      .describe('An HTTP or HTTPS origin, or an empty string to clear it so the request origin is used again'),
+  })
+  .openapi('UpdateSiteIdentity')
 export const updateSiteRegistrationSchema = z.object({ mode: signupModeSchema }).openapi('UpdateSiteRegistration')
 export const updateSiteCaptchaSchema = z
   .object({
@@ -340,6 +376,7 @@ export type ImageDomainDnsRecord = z.infer<typeof imageDomainDnsRecordSchema>
 export type ImageDomainSettings = z.infer<typeof imageDomainSettingsSchema>
 export type UpdateImageDomainSettingsInput = z.infer<typeof updateImageDomainSettingsSchema>
 export type ImageDomainProviderResponse = z.infer<typeof imageDomainProviderResponseSchema>
+export type ImageDomainProviderSaveResult = z.infer<typeof imageDomainProviderSaveResultSchema>
 export type UpdateSiteIdentityInput = z.infer<typeof updateSiteIdentitySchema>
 export type UpdateSiteRegistrationInput = z.infer<typeof updateSiteRegistrationSchema>
 export type UpdateSiteCaptchaInput = z.infer<typeof updateSiteCaptchaSchema>

@@ -7,20 +7,27 @@ import { FREE_TEAM_LIMIT, SignupMode, ZPAN_CLOUD_URL_DEFAULT } from '@shared/con
 import type { BindingState, LicenseAssertion, LicenseEdition } from '@shared/types'
 import { verify } from 'paseto-ts/v4'
 import { z } from 'zod'
-import { getTrustedPublicKeys } from '../../domain/license-keys'
+import {
+  getTrustedLicenseKeys,
+  licenseKeyAllowsHost,
+  licenseKeyAllowsIssuer,
+  type TrustedLicenseKey,
+} from '../../domain/license-keys'
 import { effectiveFeatures, hasFeature } from '../../domain/licensing'
 import {
   AppError,
   type CloudInstanceInfo,
   CloudInvalidResponseError,
-  CloudNetworkError,
   CloudUnboundError,
+  type ErrorText,
+  englishMessage,
   type InstanceRepo,
   type LicenseBindingRepo,
   type LicensingCloudGateway,
   type MemberCountRepo,
   type PairingPollResponse,
   type PairingResponse,
+  productMessage,
   type SystemOptionsRepo,
 } from '../ports'
 import { buildCloudInstanceInfo } from './instance-info'
@@ -65,7 +72,7 @@ export function normalizeHost(host: string | null | undefined): string | null {
   try {
     return new URL(host.includes('://') ? host : `http://${host}`).host.toLowerCase()
   } catch {
-    return host.split('/')[0]?.toLowerCase() || null
+    return null
   }
 }
 
@@ -79,7 +86,7 @@ export function verifyCertificate(cert: string, options: VerifyCertificateOption
 export function verifyCertificateResult(cert: string, options: VerifyCertificateOptions): VerifyCertificateResult {
   let claimReason: CertificateRejectionReason | null = null
 
-  for (const key of getTrustedPublicKeys()) {
+  for (const key of getTrustedLicenseKeys()) {
     const outcome = tryVerify(cert, key, options)
     if (outcome.ok) return outcome
     // Signature passed for this key but a claim failed — remember the first such
@@ -94,24 +101,30 @@ export function verifyCertificateResult(cert: string, options: VerifyCertificate
   return { ok: false, reason: claimReason ?? 'signature' }
 }
 
-function tryVerify(cert: string, publicKey: string, options: VerifyCertificateOptions): VerifyCertificateResult {
+function tryVerify(cert: string, key: TrustedLicenseKey, options: VerifyCertificateOptions): VerifyCertificateResult {
   let payload: LicenseAssertion
   try {
-    ;({ payload } = verify<LicenseAssertion>(publicKey, cert, { validatePayload: false }))
+    ;({ payload } = verify<LicenseAssertion>(key.publicKey, cert, { validatePayload: false }))
   } catch {
     return { ok: false, reason: 'signature' }
   }
 
   const now = Math.floor(Date.now() / 1000)
   const currentHost = normalizeHost(options.currentHost)
-  const authorizedHosts = Array.isArray(payload.authorizedHosts)
-    ? payload.authorizedHosts.map((host) => normalizeHost(host)).filter((host): host is string => Boolean(host))
-    : []
+  const rawHosts: unknown[] = Array.isArray(payload.authorizedHosts) ? payload.authorizedHosts : []
+  const authorizedHosts = rawHosts
+    .map((host) => (typeof host === 'string' ? normalizeHost(host) : null))
+    .filter((host): host is string => Boolean(host))
 
   if (payload.type !== 'zpan.license') {
     return { ok: false, reason: 'type' }
   }
-  if (payload.issuer !== trustedIssuerFromCloudUrl(options.cloudBaseUrl)) {
+  // The issuer must match both the key that signed the certificate and the cloud
+  // this instance is configured to trust.
+  if (
+    !licenseKeyAllowsIssuer(key, payload.issuer) ||
+    payload.issuer !== trustedIssuerFromCloudUrl(options.cloudBaseUrl)
+  ) {
     return { ok: false, reason: 'issuer' }
   }
   if (payload.instanceId !== options.instanceId) {
@@ -126,7 +139,13 @@ function tryVerify(cert: string, publicKey: string, options: VerifyCertificateOp
   if (payload.expiresAt <= now) {
     return { ok: false, reason: 'expired' }
   }
-  if (currentHost && !authorizedHosts.includes(currentHost)) {
+  // Hosts are matched exactly, and every host the certificate names must also lie
+  // inside the signing key's host scope.
+  if (authorizedHosts.length !== rawHosts.length || !authorizedHosts.every((host) => licenseKeyAllowsHost(key, host))) {
+    return { ok: false, reason: 'host' }
+  }
+  if (options.currentHost && !currentHost) return { ok: false, reason: 'host' }
+  if (currentHost && (!authorizedHosts.includes(currentHost) || !licenseKeyAllowsHost(key, currentHost))) {
     return { ok: false, reason: 'host' }
   }
 
@@ -161,7 +180,7 @@ export interface VerifyCloudEventTokenOptions {
 }
 
 export function verifyCloudEventToken(token: string, options: VerifyCloudEventTokenOptions): CloudEventToken | null {
-  for (const key of getTrustedPublicKeys()) {
+  for (const key of getTrustedLicenseKeys()) {
     const event = tryVerifyCloudEventToken(token, key, options)
     if (event) return event
   }
@@ -170,16 +189,17 @@ export function verifyCloudEventToken(token: string, options: VerifyCloudEventTo
 
 function tryVerifyCloudEventToken(
   token: string,
-  publicKey: string,
+  key: TrustedLicenseKey,
   options: VerifyCloudEventTokenOptions,
 ): CloudEventToken | null {
   try {
-    const { payload } = verify<Record<string, unknown>>(publicKey, token, { validatePayload: false })
+    const { payload } = verify<Record<string, unknown>>(key.publicKey, token, { validatePayload: false })
     const parsed = cloudEventTokenSchema.safeParse(payload)
     if (!parsed.success) return null
 
     const event = parsed.data
     const now = Math.floor(Date.now() / 1000)
+    if (!licenseKeyAllowsIssuer(key, event.issuer)) return null
     if (event.issuer !== trustedIssuerFromCloudUrl(options.cloudBaseUrl)) return null
     if (event.audience !== options.instanceId && event.audience !== options.boundLicenseId) return null
     if (event.boundLicenseId !== options.boundLicenseId) return null
@@ -205,7 +225,7 @@ export interface BindingStateOptions {
 // Reads the active license binding and derives the runtime BindingState by
 // verifying the cached certificate. Orchestration: repo read + pure verify.
 export async function loadBindingState(
-  deps: { licenseBinding: LicenseBindingRepo },
+  deps: { licenseBinding: LicenseBindingRepo; licenseCloudBaseUrl?: string },
   options: BindingStateOptions = {},
 ): Promise<BindingState> {
   const state = await deps.licenseBinding.loadLicenseState()
@@ -216,14 +236,14 @@ export async function loadBindingState(
     active: false,
     account_email: state.cloudAccountEmail ?? undefined,
     last_refresh_at: state.lastRefreshAt ?? undefined,
-    last_refresh_error: state.lastRefreshError ?? undefined,
+    last_refresh_error: state.lastRefreshError ? refreshErrorMessage(state.lastRefreshError) : undefined,
   }
 
   if (state.cachedCert && state.instanceId) {
     const assertion = verifyCertificate(state.cachedCert, {
       instanceId: state.instanceId,
       currentHost: options.currentHost,
-      cloudBaseUrl: options.cloudBaseUrl,
+      cloudBaseUrl: options.cloudBaseUrl ?? deps.licenseCloudBaseUrl,
     })
     if (assertion) {
       result.active = true
@@ -242,7 +262,28 @@ export async function loadBindingState(
 
 const INVALID_CERTIFICATE_ERROR = 'Invalid certificate from cloud'
 const INVALID_ENTITLEMENT_RESPONSE_ERROR = 'Invalid entitlement response from cloud'
+const INVALID_RESPONSE_MESSAGE: ErrorText = 'ZPan Cloud returned an unexpected response'
+const REFRESH_FAILED_MESSAGE: ErrorText = 'ZPan Cloud could not complete the request. Try again later.'
+const SUPERSEDED_REFRESH_ERROR = 'Refresh token was rotated by a concurrent refresh'
 const DEDUP_WINDOW_SEC = 5 * 60
+// A manual refresh within this many seconds of another refresh, or of one still in
+// flight, does not call Cloud: both would send the same refresh token, and Cloud
+// rejects the second as already rotated.
+const MANUAL_REFRESH_WINDOW_SEC = 10
+
+// Every refresh path claims the binding first. The claim is atomic, so two
+// refreshes never send the same refresh token to Cloud at once.
+async function claimRefresh(licenseBinding: LicenseBindingRepo, id: string, windowSec: number): Promise<boolean> {
+  const now = Math.floor(Date.now() / 1000)
+  return licenseBinding.claimLicenseRefresh(id, now, now - windowSec + 1)
+}
+
+// The product message for a refresh failure. The binding stores this, never the
+// failure's own text, which only the refresh log carries. A row stored before that
+// rule holds raw text, which maps to the generic message.
+function refreshErrorMessage(text: string): string {
+  return englishMessage(productMessage(text, REFRESH_FAILED_MESSAGE))
+}
 
 function normaliseCert(
   raw: string,
@@ -252,13 +293,22 @@ function normaliseCert(
   return { cert: raw, certificateExpiresAt: assertion?.expiresAt ?? null }
 }
 
+// What a refresh cycle did. Recoverable failures are persisted on the binding
+// (last_refresh_error) and reported here so callers can log them instead of
+// mistaking a swallowed failure for success.
+export type RefreshOutcome =
+  | { status: 'unbound' }
+  | { status: 'ok'; certificateExpiresAt: number }
+  | { status: 'revoked' }
+  | { status: 'error'; error: string }
+
 export async function performRefresh(
   deps: { licensingCloud: LicensingCloudGateway; licenseBinding: LicenseBindingRepo },
   baseUrl: string,
   instance?: CloudInstanceInfo,
-): Promise<void> {
+): Promise<RefreshOutcome> {
   const state = await deps.licenseBinding.loadLicenseState()
-  if (!state.refreshToken || !state.instanceId) return
+  if (!state.refreshToken || !state.instanceId) return { status: 'unbound' }
 
   try {
     const data = await deps.licensingCloud.refreshEntitlement(baseUrl, state.refreshToken, instance)
@@ -267,12 +317,12 @@ export async function performRefresh(
       cloudBaseUrl: baseUrl,
     })
     if (!certificateExpiresAt) {
-      await deps.licenseBinding.setLicenseRefreshError(state.id, INVALID_CERTIFICATE_ERROR)
-      return
+      await deps.licenseBinding.setLicenseRefreshError(state.id, INVALID_RESPONSE_MESSAGE)
+      return { status: 'error', error: INVALID_CERTIFICATE_ERROR }
     }
     if (!data.binding?.storeId || !data.account) {
-      await deps.licenseBinding.setLicenseRefreshError(state.id, INVALID_ENTITLEMENT_RESPONSE_ERROR)
-      return
+      await deps.licenseBinding.setLicenseRefreshError(state.id, INVALID_RESPONSE_MESSAGE)
+      return { status: 'error', error: INVALID_ENTITLEMENT_RESPONSE_ERROR }
     }
 
     await deps.licenseBinding.updateLicenseBindingAfterRefresh({
@@ -284,15 +334,27 @@ export async function performRefresh(
       cloudAccountEmail: data.account.email,
       lastRefreshAt: Math.floor(Date.now() / 1000),
     })
+    return { status: 'ok', certificateExpiresAt }
   } catch (err) {
     if (err instanceof CloudUnboundError) {
+      // Cloud rejects a refresh token that another refresh already rotated. When
+      // the stored token changed while this request was in flight, that refresh
+      // won the race and the binding is still good, so keep it.
+      const current = await deps.licenseBinding.loadLicenseState()
+      if (current.refreshToken && current.refreshToken !== state.refreshToken) {
+        return { status: 'error', error: SUPERSEDED_REFRESH_ERROR }
+      }
       await deps.licenseBinding.clearLicenseBinding('revoked')
-      return
+      return { status: 'revoked' }
     }
 
-    if (err instanceof CloudInvalidResponseError || err instanceof CloudNetworkError || err instanceof Error) {
-      await deps.licenseBinding.setLicenseRefreshError(state.id, err.message)
-      return
+    if (err instanceof CloudInvalidResponseError) {
+      await deps.licenseBinding.setLicenseRefreshError(state.id, INVALID_RESPONSE_MESSAGE)
+      return { status: 'error', error: err.message }
+    }
+    if (err instanceof Error) {
+      await deps.licenseBinding.setLicenseRefreshError(state.id, refreshErrorMessage(err.message))
+      return { status: 'error', error: err.message }
     }
 
     throw err
@@ -303,7 +365,8 @@ export type LicensingRefreshDeps = { licenseBinding: LicenseBindingRepo; licensi
 
 // Cron/route-safe entry over performRefresh: skips when unbound or refreshed
 // within the dedup window, and swallows every error (the scheduler must never
-// see a rejection). performRefresh itself owns the network/cert handling.
+// see a rejection). performRefresh itself owns the network/cert handling; this
+// logs its outcome so failures it records on the binding are visible in logs.
 export async function runLicensingRefresh(
   deps: LicensingRefreshDeps,
   cloudBaseUrl: string,
@@ -312,48 +375,66 @@ export async function runLicensingRefresh(
   const state = await deps.licenseBinding.loadLicenseState()
   if (!state.refreshToken) return // unbound — no-op
 
-  const nowSec = Math.floor(Date.now() / 1000)
-  if (state.lastRefreshAt != null && nowSec - state.lastRefreshAt < DEDUP_WINDOW_SEC) return
+  if (!(await claimRefresh(deps.licenseBinding, state.id, DEDUP_WINDOW_SEC))) return
 
   try {
-    if (instance) {
-      await performRefresh(deps, cloudBaseUrl, instance)
-    } else {
-      await performRefresh(deps, cloudBaseUrl)
-    }
-    console.log('licensing.refresh.ok')
+    const outcome = instance
+      ? await performRefresh(deps, cloudBaseUrl, instance)
+      : await performRefresh(deps, cloudBaseUrl)
+    logRefreshOutcome(outcome)
   } catch (err) {
     const code = err instanceof Error ? err.message : String(err)
     console.error(`licensing.refresh.error code=${code}`)
   }
 }
 
+function logRefreshOutcome(outcome: RefreshOutcome): void {
+  switch (outcome.status) {
+    case 'ok':
+      console.log(`licensing.refresh.ok expires_at=${outcome.certificateExpiresAt}`)
+      return
+    case 'revoked':
+      console.warn('licensing.refresh.revoked')
+      return
+    case 'error':
+      console.error(`licensing.refresh.error code=${outcome.error}`)
+      return
+    case 'unbound':
+      return
+  }
+}
+
 // ─── License-gated policy ────────────────────────────────────────────────────
 
-export type TeamCountDeps = { memberCount: MemberCountRepo; licenseBinding: LicenseBindingRepo }
+export type TeamCountDeps = {
+  memberCount: MemberCountRepo
+  licenseBinding: LicenseBindingRepo
+  licenseCloudBaseUrl?: string
+}
 
 export async function checkTeamLimit(
   deps: TeamCountDeps,
   userId: string,
 ): Promise<{ allowed: boolean; count: number; limit: number }> {
-  const [count, state] = await Promise.all([
-    deps.memberCount.countUserOrgs(userId),
-    loadBindingState({ licenseBinding: deps.licenseBinding }),
-  ])
+  const [count, state] = await Promise.all([deps.memberCount.countUserOrgs(userId), loadBindingState(deps)])
   const unlimited = hasFeature('teams_unlimited', state)
   return { allowed: unlimited || count < FREE_TEAM_LIMIT, count, limit: FREE_TEAM_LIMIT }
 }
 
-export type SignupModeDeps = { systemOptions: SystemOptionsRepo; licenseBinding: LicenseBindingRepo }
+export type SignupModeDeps = {
+  systemOptions: SystemOptionsRepo
+  licenseBinding: LicenseBindingRepo
+  licenseCloudBaseUrl?: string
+}
 
 export async function resolveEffectiveSignupMode(
-  deps: Pick<SignupModeDeps, 'licenseBinding'>,
+  deps: Pick<SignupModeDeps, 'licenseBinding' | 'licenseCloudBaseUrl'>,
   raw: string | null | undefined,
 ): Promise<SignupMode> {
   if (raw === SignupMode.INVITE_ONLY || raw === SignupMode.CLOSED) return raw
   if (raw !== SignupMode.OPEN) return SignupMode.OPEN
 
-  const state = await loadBindingState({ licenseBinding: deps.licenseBinding })
+  const state = await loadBindingState(deps)
   return hasFeature('open_registration', state) ? SignupMode.OPEN : SignupMode.INVITE_ONLY
 }
 
@@ -432,15 +513,16 @@ export type PollPairingOutcome =
   | { ok: false; error: AppError }
 
 // A rejected pairing certificate always renders 502 INVALID_CERTIFICATE; the
-// specific rejection reason and any best-effort cloud-unbind failure ride along
-// as metadata for diagnostics.
+// rejection code rides along as metadata; a best-effort cloud-unbind failure goes
+// only to the server log.
 function invalidCertificate(
   certificateReason: CertificateRejectionReason | 'incomplete_response' | 'no_certificate',
   cloudUnbindError: string | null,
 ): AppError {
   return new AppError(502, 'Invalid certificate', {
     reason: 'INVALID_CERTIFICATE',
-    metadata: { certificateReason, ...(cloudUnbindError ? { cloudUnbindError } : {}) },
+    metadata: { certificateReason },
+    ...(cloudUnbindError ? { diagnostics: { reason: 'EXTERNAL_ERROR', message: cloudUnbindError } } : {}),
   })
 }
 
@@ -518,12 +600,67 @@ export async function triggerRefresh(
   deps: TriggerRefreshDeps,
   params: TriggerRefreshParams,
 ): Promise<{ lastRefreshAt: number | null }> {
-  const instance = await buildCloudInstanceInfo(deps, { url: params.instanceUrl, runtime: params.runtime })
-  await performRefresh(deps, params.baseUrl, instance)
+  const current = await deps.licenseBinding.loadLicenseState()
+  if (current.refreshToken && (await claimRefresh(deps.licenseBinding, current.id, MANUAL_REFRESH_WINDOW_SEC))) {
+    const instance = await buildCloudInstanceInfo(deps, { url: params.instanceUrl, runtime: params.runtime })
+    logRefreshOutcome(await performRefresh(deps, params.baseUrl, instance))
+  }
 
   const state = await deps.licenseBinding.loadLicenseState()
 
   return { lastRefreshAt: state.lastRefreshAt }
+}
+
+// ─── Worker Preview hosts ────────────────────────────────────────────────────
+//
+// Worker Previews share one staging database and so one license binding. Staging
+// Cloud signs that binding a certificate listing the preview hosts it has seen
+// recently, and it sees a host only when that preview reports itself on a refresh
+// (zpan-cloud docs/license-preview-hosts.md). Previews run no cron, so a preview
+// refreshes the certificate itself when it does not list the preview's host or
+// has expired.
+
+const PREVIEW_REFRESH_INTERVAL_SEC = 60
+
+// True when the certificate is valid for this instance in every claim except that
+// it does not list `currentHost` or has expired, and the key that signed it may
+// authorize that host.
+export function certificateNeedsPreviewRefresh(cert: string, options: VerifyCertificateOptions): boolean {
+  const host = normalizeHost(options.currentHost)
+  if (!host) return false
+  for (const key of getTrustedLicenseKeys()) {
+    const outcome = tryVerify(cert, key, { instanceId: options.instanceId, cloudBaseUrl: options.cloudBaseUrl })
+    const refreshable = outcome.ok ? !outcome.assertion.authorizedHosts.includes(host) : outcome.reason === 'expired'
+    if (outcome.ok && !refreshable) return false
+    if (refreshable && licenseKeyAllowsHost(key, host)) return true
+  }
+  return false
+}
+
+export interface ReportPreviewHostParams extends TriggerRefreshParams {
+  currentHost: string
+}
+
+// Refreshes the certificate, reporting this preview's origin, when the stored
+// certificate does not list the preview's host or has expired. At most one such
+// refresh runs per minute across every preview sharing the binding, and a refresh
+// that just ran (from any path) also holds the claim. Returns whether a refresh
+// ran and succeeded.
+export async function reportPreviewHost(deps: TriggerRefreshDeps, params: ReportPreviewHostParams): Promise<boolean> {
+  const state = await deps.licenseBinding.loadLicenseState()
+  if (!state.refreshToken || !state.cachedCert || !state.instanceId) return false
+  const needsRefresh = certificateNeedsPreviewRefresh(state.cachedCert, {
+    instanceId: state.instanceId,
+    currentHost: params.currentHost,
+    cloudBaseUrl: params.baseUrl,
+  })
+  if (!needsRefresh) return false
+  if (!(await claimRefresh(deps.licenseBinding, state.id, PREVIEW_REFRESH_INTERVAL_SEC))) return false
+
+  const instance = await buildCloudInstanceInfo(deps, { url: params.instanceUrl, runtime: params.runtime })
+  const outcome = await performRefresh(deps, params.baseUrl, instance)
+  logRefreshOutcome(outcome)
+  return outcome.status === 'ok'
 }
 
 export type UnbindLicenseDeps = {
@@ -565,7 +702,7 @@ export async function unbindLicense(
       ok: false,
       error: new AppError(502, 'License unbound locally, but cloud unbind failed', {
         reason: 'CLOUD_UNBIND_FAILED',
-        metadata: { cloudUnbindError },
+        diagnostics: { reason: 'EXTERNAL_ERROR', message: cloudUnbindError },
       }),
     }
   }

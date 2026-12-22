@@ -20,12 +20,15 @@ import {
 import type { SiteConfig } from '@shared/schemas'
 import type { AuthProvider } from '@shared/types'
 import { hasFeature } from '../../domain/licensing'
+import type { Database } from '../../platform/interface'
 import {
   type AppError,
   badRequest,
   type CacheService,
   featureBlocked,
   type LicenseBindingRepo,
+  msg,
+  type OAuthGateway,
   type SystemOptionsRepo,
 } from '../ports'
 import { invalidateSiteConfig } from './config-cache'
@@ -34,6 +37,7 @@ import { loadBindingState } from './licensing'
 export type AuthProviderDeps = {
   systemOptions: SystemOptionsRepo
   licenseBinding: LicenseBindingRepo
+  licenseCloudBaseUrl?: string
   cache?: CacheService
 }
 
@@ -105,6 +109,18 @@ export async function listAuthProviders(
   return { items }
 }
 
+export async function listAuthProviderSettings(
+  deps: Pick<AuthProviderDeps, 'systemOptions'> & { oauth: OAuthGateway },
+  db: Database,
+  { authOrigin }: { authOrigin: string },
+) {
+  const [{ items }, registeredApplications] = await Promise.all([
+    listAuthProviders(deps, { authOrigin }),
+    deps.oauth.listRegisteredApplications(db),
+  ])
+  return { items, registeredApplications }
+}
+
 export async function listPublicAuthProviders(
   deps: Pick<AuthProviderDeps, 'systemOptions'>,
 ): Promise<SiteConfig['auth']['providers']> {
@@ -132,7 +148,7 @@ export async function upsertAuthProvider(
 ): Promise<UpsertProviderOutcome> {
   if (!isValidProviderId(providerId)) return { ok: false, error: badRequest(INVALID_PROVIDER_ID_MESSAGE) }
   if (input.type === 'builtin' && !BUILTIN_PROVIDER_IDS.includes(providerId)) {
-    return { ok: false, error: badRequest(`Unknown builtin provider: ${providerId}`) }
+    return { ok: false, error: badRequest(msg('Unknown builtin provider: {id}', { id: providerId })) }
   }
   if (input.type === 'oidc' && !input.discoveryUrl)
     return { ok: false, error: badRequest('discoveryUrl is required for OIDC providers') }

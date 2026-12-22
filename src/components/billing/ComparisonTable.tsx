@@ -25,9 +25,12 @@ function FeatureCell({
     return <span className="text-sm text-muted-foreground">{t(value.i18nKey, value.params)}</span>
   }
   return value ? (
-    <Check className={muted ? 'size-4 text-muted-foreground' : 'size-4 text-primary'} aria-label="Included" />
+    <Check
+      className={muted ? 'size-4 text-muted-foreground' : 'size-4 text-primary'}
+      aria-label={t('common.included')}
+    />
   ) : (
-    <Minus className="size-4 text-muted-foreground" aria-label="Not included" />
+    <Minus className="size-4 text-muted-foreground" aria-label={t('common.notIncluded')} />
   )
 }
 
@@ -54,9 +57,7 @@ export function ComparisonTable() {
             <TableRow>
               <TableHead className="pl-6">{t('settings.billing.comparison.feature')}</TableHead>
               <TableHead className="w-28 text-center">{t('settings.billing.comparison.community')}</TableHead>
-              <TableHead className="w-28 text-center" style={{ color: '#1A73E8' }}>
-                {t('settings.billing.comparison.pro')}
-              </TableHead>
+              <TableHead className="w-28 text-center text-primary">{t('settings.billing.comparison.pro')}</TableHead>
               <TableHead className="w-28 text-center">{t('settings.billing.comparison.business')}</TableHead>
             </TableRow>
           </TableHeader>

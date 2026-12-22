@@ -134,12 +134,19 @@ describe('SignUp — submission payload construction', () => {
     expect(payload.siteInvitationToken).toBeUndefined()
   })
 
-  it('always sets callbackURL to "/files"', () => {
+  it('passes the relative /files callbackURL to the email sign-up', () => {
     const payloadOpen = buildSignUpPayload(SignupMode.OPEN, baseFields)
     const payloadInvite = buildSignUpPayload(SignupMode.INVITE_ONLY, baseFields)
 
     expect(payloadOpen.callbackURL).toBe('/files')
     expect(payloadInvite.callbackURL).toBe('/files')
+  })
+
+  it('never carries a host or an encoded path slash into the callbackURL', () => {
+    const payload = buildSignUpPayload(SignupMode.OPEN, baseFields)
+
+    expect(payload.callbackURL).not.toMatch(/https?:\/\//)
+    expect(payload.callbackURL).not.toContain('%252F')
   })
 
   it('includes all base fields in payload', () => {

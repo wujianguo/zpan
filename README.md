@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Deploy on Cloudflare Workers or Docker. Upload directly to object storage.
+  Deploy on Cloudflare Workers or Docker, Upload directly to object storage.
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@
 </p>
 
 <p align="center">
-  🎉 <strong>ZPan v2 is here.</strong> To celebrate, we're giving away ZPan Pro three ways — for early stargazers, contributors, and new stars. See <a href="docs/v2-launch-offers.md"><strong>v2 Launch Offers</strong></a>.
+  🎁 <strong>Earn ZPan Pro for free</strong> by contributing to ZPan or keeping your star on it. <a href="https://zpan.space/docs/reference/earn-pro/">See how</a>.
 </p>
 
 ## What is ZPan?
@@ -112,14 +112,12 @@ Deploy via GitHub Actions with zero server management. Free tier covers personal
 1. **Fork** this repository
 2. In your fork, go to **Settings → Secrets and variables → Actions** and add:
    - `CLOUDFLARE_ACCOUNT_ID` — found on the [Cloudflare dashboard](https://dash.cloudflare.com/) sidebar
-   - `CLOUDFLARE_API_TOKEN` — create one [here](https://dash.cloudflare.com/profile/api-tokens) with **Workers Scripts:Edit**, **D1:Edit**, and **R2 Storage:Edit** permissions (R2 scope is needed to auto-provision the avatar/logo bucket)
+   - `CLOUDFLARE_API_TOKEN` — create one [here](https://dash.cloudflare.com/profile/api-tokens) with **Workers Scripts:Edit**, **D1:Edit**, **Workers KV Storage:Edit**, and **R2 Storage:Edit** permissions (R2 scope is needed to auto-provision the avatar/logo bucket)
 3. Go to the **Actions** tab, select **Deploy to Cloudflare Workers**, and click **Run workflow**
 
 After initial setup, the workflow runs automatically every time you sync your fork with the latest release.
 
-This `CLOUDFLARE_API_TOKEN` is the **deployment token** used only by GitHub Actions/Wrangler to deploy ZPan and manage its D1/R2 resources. It is separate from the zone-scoped Cloudflare token entered later in **Admin Settings → Image custom domains**. The latter lets a running ZPan instance manage Cloudflare for SaaS hostnames and does not need D1 or R2 permissions. See [Image custom domains](docs/image-custom-domains.md).
-
-Dedicated WebDAV domain: enable WebDAV and configure its optional hostname in Admin Settings, then extend the API token with **Transform Rules:Edit**. When the hostname is left blank, a primary Worker Custom Domain such as `files.example.com` produces `dav.files.example.com`; the deployment workflow automatically attaches and verifies that derived hostname, manages the root-to-`/dav` rewrite, and records its readiness. Other deployments can verify their manually configured DNS/proxy from **Admin Settings → WebDAV**. Until verification succeeds, ZPan advertises the original `/dav/` endpoint. See [WebDAV custom domains](docs/webdav-custom-domain.md).
+The deployment token is used only by GitHub Actions and Wrangler. Image custom domains and a dedicated WebDAV hostname need extra permissions, described in the [Cloudflare Workers guide](https://zpan.space/docs/deployment/cloudflare/).
 
 ### AWS Lambda
 
@@ -131,7 +129,7 @@ Deploy via GitHub Actions using SAM. Lambda Function URL provides HTTPS with no 
    - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`
 3. Go to the **Actions** tab, select **Deploy to AWS Lambda**, and click **Run workflow**
 
-See [docs/deploy/aws-lambda.md](docs/deploy/aws-lambda.md) for full setup instructions and IAM permissions.
+See the [AWS Lambda guide](https://zpan.space/docs/deployment/aws-lambda/) for IAM permissions and the full setup.
 
 ### Docker
 
@@ -161,13 +159,13 @@ After startup:
 
 > **Important:** The storage endpoint must be accessible from the **client browser**, since files upload directly to S3 via presigned URLs. Use `http://localhost:9000` for local development, or your server's public URL for production.
 
+Vercel, Netlify, Azure Functions and Google Cloud Run are supported too. Every runtime has a full guide at [zpan.space](https://zpan.space/docs/).
+
 ## Documentation
 
-- [v2 Launch Offers](docs/v2-launch-offers.md) — earn ZPan Pro for free
-- [ZPan Agent Skill](docs/agent-skill.md) — agent workflows for Restish setup, least-privilege profiles, uploads, CI, and MCP
-- [Restish ZPan upload plugin](docs/restish-zpan.md) — install `restish-zpan` and upload local files through Restish profiles
-- [Roadmap](V2_ROADMAP.md)
-- [Contributing](CONTRIBUTING.md)
+User, administrator and deployment guides are at [zpan.space/docs](https://zpan.space/docs/).
+
+What we plan to build next is in the [roadmap](ROADMAP.md).
 
 ## v1
 

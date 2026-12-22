@@ -1,23 +1,24 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
 import {
   createDownloaderResponseSchema,
   createDownloaderSchema,
   downloaderHeartbeatResultSchema,
   downloaderHeartbeatSchema,
   downloaderSchema,
+  opaqueIdSchema,
   pageSchema,
   updateDownloaderCreditBillingSchema,
   updateDownloaderSchema,
 } from '@shared/schemas'
 import { FREE_DOWNLOADER_LIMIT } from '../../../shared/constants'
 import { hasFeature } from '../../domain/licensing'
-import { requireAdmin, requireDownloader, requireDownloaderRegistration } from '../../middleware/auth'
-import type { Env } from '../../middleware/platform'
 import {
   createDownloader,
   createDownloaderWithBootstrapCredential,
   deleteDownloader,
   listDownloaders,
+  openDownloaderSocket,
   recordDownloaderHeartbeat,
   updateDownloader,
   updateDownloaderCreditBilling,
@@ -25,18 +26,18 @@ import {
 import { featureBlocked, unauthorized } from '../../usecases/ports'
 import { loadBindingState } from '../../usecases/site/licensing'
 import { authRoute, errorResponse, jsonBody, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 
 const downloaderListSchema = pageSchema(downloaderSchema, 'DownloaderList')
 
 const listRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.DOWNLOADERS_READ], siteRole: 'admin' },
   {
     operationId: 'listDownloaders',
     summary: 'List downloaders',
     tags: ['Downloaders'],
     method: 'get',
     path: '/',
-    middleware: [requireAdmin] as const,
     responses: {
       200: jsonContent(downloaderListSchema, 'Downloaders'),
       401: errorResponse('Unauthorized'),
@@ -45,14 +46,16 @@ const listRoute = authRoute(
 )
 
 const createRouteDoc = authRoute(
-  { access: 'anyOf', policies: [{ access: 'admin' }, { access: 'downloader-bootstrap' }] },
+  {
+    scopes: [AuthorizationScope.DOWNLOADERS_CREATE],
+    siteRole: 'admin',
+  },
   {
     operationId: 'createDownloader',
     summary: 'Register downloader',
     tags: ['Downloaders'],
     method: 'post',
     path: '/',
-    middleware: [requireDownloaderRegistration] as const,
     request: jsonBody(createDownloaderSchema),
     responses: {
       201: jsonContent(createDownloaderResponseSchema, 'Downloader registration'),
@@ -63,15 +66,14 @@ const createRouteDoc = authRoute(
 )
 
 const updateRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.DOWNLOADERS_UPDATE], siteRole: 'admin' },
   {
     operationId: 'updateDownloader',
     summary: 'Update downloader',
     tags: ['Downloaders'],
     method: 'patch',
     path: '/{id}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }), ...jsonBody(updateDownloaderSchema) },
+    request: { params: z.object({ id: opaqueIdSchema }), ...jsonBody(updateDownloaderSchema) },
     responses: {
       200: jsonContent(downloaderSchema, 'Updated downloader'),
       402: errorResponse('Feature not available'),
@@ -81,15 +83,14 @@ const updateRoute = authRoute(
 )
 
 const updateCreditBillingRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.DOWNLOADERS_UPDATE], siteRole: 'admin' },
   {
     operationId: 'updateDownloaderCreditBilling',
     summary: 'Update downloader credit billing',
     tags: ['Downloaders'],
     method: 'put',
     path: '/{id}/credit-billing',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }), ...jsonBody(updateDownloaderCreditBillingSchema) },
+    request: { params: z.object({ id: opaqueIdSchema }), ...jsonBody(updateDownloaderCreditBillingSchema) },
     responses: {
       200: jsonContent(downloaderSchema, 'Updated downloader'),
       402: errorResponse('Feature not available'),
@@ -99,15 +100,14 @@ const updateCreditBillingRoute = authRoute(
 )
 
 const deleteRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.DOWNLOADERS_DELETE], siteRole: 'admin' },
   {
     operationId: 'deleteDownloader',
     summary: 'Delete downloader',
     tags: ['Downloaders'],
     method: 'delete',
     path: '/{id}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       204: { description: 'Deleted downloader' },
       404: errorResponse('Not found'),
@@ -116,14 +116,13 @@ const deleteRoute = authRoute(
 )
 
 const heartbeatRoute = authRoute(
-  { access: 'downloader' },
+  { scopes: [AuthorizationScope.DOWNLOADERS_UPDATE] },
   {
     operationId: 'recordDownloaderHeartbeat',
     summary: 'Send downloader heartbeat',
     tags: ['Downloaders'],
     method: 'post',
     path: '/me/heartbeats',
-    middleware: [requireDownloader] as const,
     request: jsonBody(downloaderHeartbeatSchema),
     responses: {
       200: jsonContent(downloaderHeartbeatResultSchema, 'Updated downloader and task commands'),
@@ -133,9 +132,38 @@ const heartbeatRoute = authRoute(
   },
 )
 
+const socketRoute = authRoute(
+  { scopes: [AuthorizationScope.DOWNLOADERS_UPDATE] },
+  {
+    operationId: 'getDownloaderSocket',
+    summary: 'Open the downloader socket',
+    description: [
+      'Upgrades to a WebSocket between the downloader and the download hub. Send `ping` every 30 seconds to keep it open; the server answers `pong`. Report the open socket as `socketConnected` in heartbeats: the server then rings the downloader for all new work and controls, and answers every heartbeat with the idle poll pace.',
+      '',
+      'Server to downloader:',
+      '',
+      '- `wake`: send a heartbeat now',
+      '- `{"type":"stream","taskId":"…"}`: a player waits for a piece of the torrent this task fills; read its torrent stream state now',
+      '',
+      'Downloader to server:',
+      '',
+      '- `{"type":"progress","reports":[{"taskId","kind":"download"|"upload","progress","runtime"}]}`: the latest progress of running tasks, as in `updateDownloadTask`. Send it every few seconds; status changes still go through `updateDownloadTask`. A report whose task has left the stage of its `kind` is ignored.',
+    ].join('\n'),
+    tags: ['Downloaders'],
+    method: 'get',
+    path: '/me/socket',
+    responses: {
+      101: { description: 'Switched to the downloader WebSocket' },
+      401: errorResponse('Unauthorized'),
+      426: errorResponse('Not a WebSocket upgrade'),
+      501: errorResponse('This deployment has no live sockets'),
+    },
+  },
+)
+
 // A missing downloader makes the usecase throw DownloadError('not_found'); the
 // global onError maps it to 404, so these handlers carry no error plumbing.
-const downloadersRoute = new OpenAPIHono<Env>()
+const downloadersRoute = createRouter()
   .openapi(listRoute, async (c) => {
     const items = await listDownloaders(c.get('deps'))
     return c.json({ items, total: items.length, page: 1, pageSize: items.length }, 200)
@@ -186,13 +214,19 @@ const downloadersRoute = new OpenAPIHono<Env>()
     return c.body(null, 204)
   })
 
-export const downloaderSelfRoute = new OpenAPIHono<Env>().openapi(heartbeatRoute, async (c) => {
-  const principal = c.get('principal')
-  if (principal?.kind !== 'downloader') throw unauthorized()
-  return c.json(
-    await recordDownloaderHeartbeat(c.get('deps'), c.get('platform'), principal.downloaderId, c.req.valid('json')),
-    200,
-  )
-})
+export const downloaderSelfRoute = createRouter()
+  .openapi(heartbeatRoute, async (c) => {
+    const principal = c.get('principal')
+    if (principal?.kind !== 'downloader') throw unauthorized()
+    return c.json(
+      await recordDownloaderHeartbeat(c.get('deps'), c.get('platform'), principal.downloaderId, c.req.valid('json')),
+      200,
+    )
+  })
+  .openapi(socketRoute, async (c) => {
+    const principal = c.get('principal')
+    if (principal?.kind !== 'downloader') throw unauthorized()
+    return openDownloaderSocket(c.get('deps'), c.req.raw, principal.downloaderId)
+  })
 
 export default downloadersRoute

@@ -2,7 +2,7 @@
 //
 // Unit tests for the licensing admin usecases (initiatePairing / pollPairing /
 // triggerRefresh / unbindLicense). Fake ports throughout; the real (in-module)
-// certificate verification runs against a test keypair swapped into PUBLIC_KEYS,
+// certificate verification runs against a test keypair trusted through the test-only key hook,
 // so the cert-acceptance and rejection branches are exercised end to end.
 //
 // The cert→features→state derivation and the HTTP wiring are covered by
@@ -11,7 +11,7 @@
 
 import { generateKeys, sign } from 'paseto-ts/v4'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PUBLIC_KEYS } from '../../domain/license-keys'
+import { trustTestLicenseKey, untrustTestLicenseKey } from '../../test/license-keys'
 import {
   AppError,
   type CloudInstanceInfo,
@@ -25,7 +25,7 @@ import {
 import { initiatePairing, pollPairing, triggerRefresh, unbindLicense } from './licensing'
 
 // Asserts a rejected pairing carries the 502 INVALID_CERTIFICATE AppError with the
-// rejection reason (+ optional cloud-unbind failure) folded into metadata.
+// rejection reason in metadata; a cloud-unbind failure stays in server-only diagnostics.
 function expectInvalidCertificate(
   out: { ok: boolean } & Record<string, unknown>,
   expected: { certificateReason: string; cloudUnbindError?: string },
@@ -36,10 +36,8 @@ function expectInvalidCertificate(
   expect(error.httpStatus).toBe(502)
   expect(error.message).toBe('Invalid certificate')
   expect(error.meta.reason).toBe('INVALID_CERTIFICATE')
-  expect(error.meta.metadata).toEqual({
-    certificateReason: expected.certificateReason,
-    ...(expected.cloudUnbindError ? { cloudUnbindError: expected.cloudUnbindError } : {}),
-  })
+  expect(error.meta.metadata).toEqual({ certificateReason: expected.certificateReason })
+  expect(error.meta.diagnostics?.message).toBe(expected.cloudUnbindError)
 }
 
 const BASE_URL = 'https://cloud.zpan.space'
@@ -48,17 +46,13 @@ const HOST = 'localhost'
 
 const { secretKey: TRUSTED_SECRET, publicKey: TRUSTED_PUBLIC } = generateKeys('public')
 const { secretKey: UNTRUSTED_SECRET } = generateKeys('public')
-const originalKeys: string[] = []
 
 beforeAll(() => {
-  originalKeys.push(...PUBLIC_KEYS)
-  PUBLIC_KEYS.length = 0
-  PUBLIC_KEYS.push(TRUSTED_PUBLIC)
+  trustTestLicenseKey(TRUSTED_PUBLIC)
 })
 
 afterAll(() => {
-  PUBLIC_KEYS.length = 0
-  for (const k of originalKeys.splice(0)) PUBLIC_KEYS.push(k)
+  untrustTestLicenseKey(TRUSTED_PUBLIC)
 })
 
 function nowSec(): number {
@@ -117,6 +111,7 @@ function makeBindingRepo(state: Partial<LicenseState> = {}) {
     createLicenseBinding,
     updateLicenseBindingAfterRefresh: vi.fn(async () => {}),
     setLicenseRefreshError: vi.fn(async () => {}),
+    claimLicenseRefresh: vi.fn(async () => true),
     clearLicenseBinding,
   } as unknown as LicenseBindingRepo
   return { licenseBinding, createLicenseBinding, clearLicenseBinding }
@@ -410,7 +405,8 @@ describe('unbindLicense', () => {
     if (!out.ok) {
       expect(out.error.httpStatus).toBe(502)
       expect(out.error.meta.reason).toBe('CLOUD_UNBIND_FAILED')
-      expect(out.error.meta.metadata).toEqual({ cloudUnbindError: 'Cloud unbind failed: 401' })
+      expect(out.error.meta.metadata).toBeUndefined()
+      expect(out.error.meta.diagnostics?.message).toBe('Cloud unbind failed: 401')
     }
     expect(binding.clearLicenseBinding).toHaveBeenCalledTimes(1)
   })

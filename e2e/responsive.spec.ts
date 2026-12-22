@@ -87,13 +87,143 @@ test.describe('Toolbar responsive layout', () => {
 // Table: secondary columns hidden on small screens
 // ---------------------------------------------------------------------------
 test.describe('File table responsive columns', () => {
-  test('desktop: all columns visible (name, size, modified, actions) @desktop', async ({ page }) => {
+  test('row actions and list/grid context menus expose the same file actions @desktop', async ({ page }) => {
+    await signUpAndGoToFiles(page)
+    await createFolder(page, 'menu-parity-folder')
+
+    const row = page.getByRole('row', { name: /menu-parity-folder/ })
+    await row.getByRole('button', { name: 'Actions' }).click()
+    const rowActions = await page.locator('[data-slot="dropdown-menu-content"]').getByRole('menuitem').allTextContents()
+    await page.keyboard.press('Escape')
+
+    await row.click({ button: 'right' })
+    const listContextActions = await page
+      .locator('[data-slot="context-menu-content"]')
+      .getByRole('menuitem')
+      .allTextContents()
+    await page.keyboard.press('Escape')
+
+    await page.getByLabel('Grid view').click()
+    await page.getByRole('button', { name: /menu-parity-folder/ }).click({ button: 'right' })
+    const gridContextActions = await page
+      .locator('[data-slot="context-menu-content"]')
+      .getByRole('menuitem')
+      .allTextContents()
+
+    expect(listContextActions).toEqual(rowActions)
+    expect(gridContextActions).toEqual(rowActions)
+  })
+
+  test('desktop: creator uses an avatar-only column with identity details on hover @desktop', async ({ page }) => {
     await signUpAndGoToFiles(page)
 
+    const creatorResponsePromise = page.waitForResponse(
+      (response) => response.url().endsWith('/creator') && response.request().method() === 'GET',
+    )
     await createFolder(page, 'test-folder')
+    expect((await creatorResponsePromise).ok()).toBe(true)
 
     await expect(page.getByRole('columnheader', { name: /size/i })).toBeVisible()
     await expect(page.getByRole('columnheader', { name: /modified/i })).toBeVisible()
+    await expect(page.getByRole('columnheader', { name: /creator/i })).toBeVisible()
+
+    const row = page.getByRole('row', { name: /test-folder/ })
+    const creatorCell = row.getByRole('cell').nth(4)
+    const creatorTrigger = creatorCell.getByRole('button', { name: /created by:/i })
+    await expect(creatorTrigger).toBeVisible()
+    const resolvedCreatorLabel = await creatorTrigger.getAttribute('aria-label')
+    const resolvedCreatorName = resolvedCreatorLabel?.replace(/^Created by:\s*/i, '')
+    expect(resolvedCreatorName).toBeTruthy()
+    await expect(creatorTrigger).not.toContainText(resolvedCreatorName!)
+    await creatorTrigger.hover()
+    const identityCard = page.locator('[data-slot="hover-card-content"]')
+    await expect(identityCard).toBeVisible()
+    await expect(identityCard.getByText(resolvedCreatorName!, { exact: true })).toBeVisible()
+    await expect(identityCard.getByText('User', { exact: true })).toBeVisible()
+
+    await page.getByLabel('Grid view').click()
+    const gridCard = page.getByRole('button', { name: /test-folder/ })
+    await expect(gridCard).toBeVisible()
+    await expect(gridCard).not.toContainText(resolvedCreatorName!)
+
+    await page.getByLabel('List view').click()
+
+    await row.getByRole('button').last().click()
+    await page.getByRole('menuitem', { name: /details/i }).click()
+    const details = page.getByRole('dialog', { name: 'test-folder' })
+    await expect(details.getByText(/created by/i)).toBeVisible()
+    await expect(details.getByTitle(resolvedCreatorName!)).toBeVisible()
+  })
+
+  test('desktop: creator hover card truncates long identity metadata @desktop', async ({ page }) => {
+    await signUpAndGoToFiles(page)
+    await createFolder(page, 'long-actor-folder')
+
+    const actorName = 'Automation identity with a deliberately long display name that must remain inside the card'
+    const actorIssuer = `https://${'identity-segment-'.repeat(8)}example.com`
+    await page.route('**/api/objects?*', async (route) => {
+      const response = await route.fetch()
+      const body = (await response.json()) as {
+        items: Array<{ name: string; createdBy: unknown }>
+      }
+      for (const item of body.items) {
+        if (item.name !== 'long-actor-folder') continue
+        item.createdBy = {
+          type: 'agent',
+          ref: 'agent-0123456789abcdef0123456789abcdef',
+          issuer: actorIssuer,
+        }
+      }
+      await route.fulfill({ response, json: body })
+    })
+    await page.route('**/api/objects/*/creator', async (route) => {
+      await route.fulfill({
+        json: {
+          type: 'agent',
+          ref: 'agent-0123456789abcdef0123456789abcdef',
+          issuer: actorIssuer,
+          name: actorName,
+          image: null,
+          profileUrl: 'https://identity.example.com/agents/agent-0123456789abcdef0123456789abcdef',
+        },
+      })
+    })
+    const creatorResponsePromise = page.waitForResponse(
+      (response) => response.url().endsWith('/creator') && response.request().method() === 'GET',
+    )
+    await page.reload()
+    expect((await creatorResponsePromise).ok()).toBe(true)
+
+    const row = page.getByRole('row', { name: /long-actor-folder/ })
+    const creator = row.locator('[data-slot="hover-card-trigger"]')
+    await expect(creator).toHaveAttribute('aria-label', `Created by: ${actorName}`)
+    await creator.hover()
+    const card = page.locator('[data-slot="hover-card-content"]')
+    await expect(card).toBeVisible()
+    await expect(card.getByRole('link')).toHaveAttribute(
+      'href',
+      'https://identity.example.com/agents/agent-0123456789abcdef0123456789abcdef',
+    )
+
+    const contained = await card.evaluate((element) => {
+      const cardRect = element.getBoundingClientRect()
+      const fields = element.querySelectorAll('[data-actor-field]')
+      return (
+        getComputedStyle(element).overflowX === 'hidden' &&
+        [...fields].every((field) => {
+          const rect = field.getBoundingClientRect()
+          return rect.left >= cardRect.left && rect.right <= cardRect.right
+        })
+      )
+    })
+    expect(contained).toBe(true)
+
+    for (const value of ['agent-0123456789abcdef0123456789abcdef', actorIssuer]) {
+      const field = card.getByTitle(value)
+      await expect(field).toHaveCSS('white-space', 'nowrap')
+      await expect(field).toHaveCSS('text-overflow', 'ellipsis')
+      expect(await field.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true)
+    }
   })
 
   test('mobile: size and modified columns are hidden @mobile', async ({ page }) => {

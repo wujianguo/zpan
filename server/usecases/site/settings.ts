@@ -30,7 +30,7 @@ import { readCaptchaConfig } from '../../domain/captcha'
 import { hasFeature } from '../../domain/licensing'
 import { normalizePublicOrigin } from '../../domain/site-public-origin'
 import { WEBDAV_AUTH_CHALLENGE, webDavPathUrl, webDavPublicUrl } from '../../domain/webdav-public-url'
-import { badRequest, featureBlocked, type LicenseBindingRepo, type SystemOptionsRepo } from '../ports'
+import { badRequest, externalError, featureBlocked, type LicenseBindingRepo, type SystemOptionsRepo } from '../ports'
 import { invalidateSiteConfig } from './config-cache'
 import { loadBindingState, resolveEffectiveSignupMode } from './licensing'
 import { getSiteRoutingConfig, refreshSiteRoutingConfig } from './routing-config'
@@ -43,6 +43,7 @@ const ALL_SETTING_KEYS = Object.values(SITE_SETTING_KEYS)
 export type SiteSettingsDeps = {
   systemOptions: SystemOptionsRepo
   licenseBinding: LicenseBindingRepo
+  licenseCloudBaseUrl?: string
   cache?: import('../ports').CacheService
 }
 
@@ -145,7 +146,7 @@ export async function getSiteWebDavRuntimeConfig(
 }
 
 async function registrationFrom(
-  deps: Pick<SiteSettingsDeps, 'licenseBinding'>,
+  deps: Pick<SiteSettingsDeps, 'licenseBinding' | 'licenseCloudBaseUrl'>,
   values: Map<string, string>,
 ): Promise<SiteRegistrationSettings> {
   const raw = values.get(SITE_SETTING_KEYS.signupMode)
@@ -156,7 +157,7 @@ async function registrationFrom(
 }
 
 export async function getSiteSettings(
-  deps: Pick<SiteSettingsDeps, 'systemOptions' | 'licenseBinding'>,
+  deps: Pick<SiteSettingsDeps, 'systemOptions' | 'licenseBinding' | 'licenseCloudBaseUrl'>,
   requestUrl: string,
 ): Promise<SiteSettings> {
   const values = optionMap(await deps.systemOptions.getMany(ALL_SETTING_KEYS))
@@ -172,9 +173,10 @@ export async function getSiteSettings(
 export async function updateSiteIdentity(
   deps: SiteSettingsDeps,
   input: UpdateSiteIdentityInput,
+  requestUrl: string,
 ): Promise<SiteIdentitySettings> {
+  // The schema admits only an origin or '', so null here means the admin cleared it.
   const publicUrl = normalizePublicOrigin(input.publicUrl)
-  if (!publicUrl) throw badRequest('Public URL must be an HTTP or HTTPS origin')
 
   const current = optionMap(
     await deps.systemOptions.getMany([
@@ -199,7 +201,7 @@ export async function updateSiteIdentity(
   await deps.systemOptions.setMany([
     { key: SITE_SETTING_KEYS.name, value: input.name },
     { key: SITE_SETTING_KEYS.description, value: input.description },
-    { key: SITE_SETTING_KEYS.publicOrigin, value: publicUrl },
+    { key: SITE_SETTING_KEYS.publicOrigin, value: publicUrl ?? '' },
     ...(publicUrlChanged
       ? [
           { key: SITE_SETTING_KEYS.webdavVerifiedOrigin, value: '' },
@@ -210,7 +212,7 @@ export async function updateSiteIdentity(
   ])
   await refreshSiteRoutingConfig(deps)
   await invalidateSiteConfig(deps)
-  return { ...input, publicUrl }
+  return { ...input, publicUrl: publicUrl ?? new URL(requestUrl).origin }
 }
 
 export async function verifySiteWebDav(
@@ -320,7 +322,11 @@ export async function updateSiteCaptcha(
   try {
     readCaptchaConfig(values)
   } catch (error) {
-    throw badRequest(error instanceof Error ? error.message : 'Captcha configuration is invalid')
+    throw externalError(
+      badRequest,
+      error instanceof Error ? error.message : String(error),
+      'Captcha configuration is invalid',
+    )
   }
 
   await deps.systemOptions.setMany(Object.entries(values).map(([key, value]) => ({ key, value })))

@@ -137,7 +137,7 @@ function AboutPage() {
                   <Badge
                     onClick={() => setChangelogOpen(true)}
                     title={t('admin.about.latestVersion')}
-                    className="cursor-pointer border-transparent bg-[#1A73E8] text-white"
+                    className="cursor-pointer border-transparent bg-primary text-primary-foreground"
                   >
                     <ArrowUpCircle />
                     {changelog.latestVersion ? `v${changelog.latestVersion}` : t('admin.about.updateAvailable')}
@@ -210,7 +210,7 @@ function AboutPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <Button className="w-full" style={{ backgroundColor: '#1A73E8' }} asChild>
+            <Button className="w-full" asChild>
               <a href={cloudUrl} target="_blank" rel="noopener noreferrer">
                 {authorized ? <BadgeCheck className="mr-2 h-4 w-4" /> : <ExternalLink className="mr-2 h-4 w-4" />}
                 {t(authorized ? 'admin.about.cloud.viewCert' : 'admin.about.cloud.cta')}

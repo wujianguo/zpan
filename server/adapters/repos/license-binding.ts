@@ -1,5 +1,5 @@
-import { eq } from 'drizzle-orm'
-import { nanoid } from 'nanoid'
+import { and, eq, isNull, lt, or } from 'drizzle-orm'
+import { generateId } from '../../../shared/ids'
 import { licenseBindings } from '../../db/schema'
 import { executeWriteTransaction } from '../../db/transaction'
 import type { Database } from '../../platform/interface'
@@ -54,7 +54,7 @@ async function createLicenseBinding(db: Database, input: CreateLicenseBindingInp
       })
       .where(eq(licenseBindings.status, 'active')),
     db.insert(licenseBindings).values({
-      id: nanoid(),
+      id: generateId(),
       cloudBindingId: input.cloudBindingId,
       cloudStoreId: input.cloudStoreId ?? null,
       instanceId: input.instanceId,
@@ -93,6 +93,21 @@ async function setLicenseRefreshError(db: Database, id: string, error: string): 
     .update(licenseBindings)
     .set({ lastRefreshError: error, updatedAt: Math.floor(Date.now() / 1000) })
     .where(eq(licenseBindings.id, id))
+}
+
+async function claimLicenseRefresh(db: Database, id: string, now: number, staleBefore: number): Promise<boolean> {
+  const rows = await db
+    .update(licenseBindings)
+    .set({ lastRefreshAt: now, updatedAt: now })
+    .where(
+      and(
+        eq(licenseBindings.id, id),
+        eq(licenseBindings.status, 'active'),
+        or(isNull(licenseBindings.lastRefreshAt), lt(licenseBindings.lastRefreshAt, staleBefore)),
+      ),
+    )
+    .returning({ id: licenseBindings.id })
+  return rows.length > 0
 }
 
 async function clearLicenseBinding(db: Database, status: LicenseBindingStatus = 'disconnected'): Promise<void> {
@@ -136,6 +151,7 @@ export function createLicenseBindingRepo(db: Database): LicenseBindingRepo {
     createLicenseBinding: (input) => createLicenseBinding(db, input),
     updateLicenseBindingAfterRefresh: (input) => updateLicenseBindingAfterRefresh(db, input),
     setLicenseRefreshError: (id, error) => setLicenseRefreshError(db, id, error),
+    claimLicenseRefresh: (id, now, staleBefore) => claimLicenseRefresh(db, id, now, staleBefore),
     clearLicenseBinding: (status) => clearLicenseBinding(db, status),
   }
 }

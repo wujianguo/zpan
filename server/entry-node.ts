@@ -8,11 +8,14 @@ import { ZPAN_CLOUD_URL_DEFAULT } from '../shared/constants'
 import { createQuotaRepo } from './adapters/repos/quota'
 import { createBootstrap } from './bootstrap'
 import { createDeps } from './composition'
+import { backgroundJobsEnabled } from './platform/interface'
 import { createLibsqlPlatform } from './platform/libsql'
 import { createNodePlatform } from './platform/node'
 import { type DeployPlatform, setDeployPlatform } from './runtime-platform'
 import { syncPendingRemoteDownloadUsageReports } from './usecases/downloads/remote-download-usage'
+import { sweepMediaLibraries } from './usecases/media-library-scan'
 import { purgeExpiredTrash, resolveTrashRetentionDays } from './usecases/object'
+import { purgeDeletedOrganizations } from './usecases/organization-purge'
 import { purgeExpiredResourceChanges } from './usecases/resource-changes'
 import { reconcileImageDomains } from './usecases/site/image-domain-provider'
 import { buildCloudInstanceInfo, runtimeInfo } from './usecases/site/instance-info'
@@ -20,6 +23,7 @@ import { INSTANCE_TELEMETRY_CRON, reportInstanceTelemetry } from './usecases/sit
 import { runLicensingRefresh } from './usecases/site/licensing'
 import { getSitePublicOrigin } from './usecases/site/public-origin'
 import { syncPendingCloudTrafficReports } from './usecases/store/traffic-metering'
+import { evictTorrents } from './usecases/torrents/eviction'
 
 const REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000 // 6 hours
 const TRAFFIC_SYNC_INTERVAL_MS = 10 * 60 * 1000 // 10 minutes
@@ -101,6 +105,14 @@ console.log('traffic.sync.scheduler.started interval=10m')
 setInterval(() => {
   void syncPendingCloudTrafficReports(deps, { cloudBaseUrl })
   void syncPendingRemoteDownloadUsageReports(deps, { cloudBaseUrl })
+  if (backgroundJobsEnabled(platform)) {
+    sweepMediaLibraries(deps, { cloudBaseUrl }).catch((err) => {
+      console.error(`media_library.sweep.error code=${err instanceof Error ? err.message : String(err)}`)
+    })
+  }
+  evictTorrents(deps).catch((err) => {
+    console.error(`torrents.evict.error code=${err instanceof Error ? err.message : String(err)}`)
+  })
 }, TRAFFIC_SYNC_INTERVAL_MS)
 
 function reportNodeInstanceTelemetry(): void {
@@ -147,6 +159,8 @@ function purgeExpiredTrashJob(): void {
     try {
       const purged = await purgeExpiredTrash(deps, resolveTrashRetentionDays(process.env.ZPAN_TRASH_RETENTION_DAYS))
       if (purged > 0) console.log(`trash.purge.done count=${purged}`)
+      const orgs = await purgeDeletedOrganizations(deps)
+      if (orgs > 0) console.log(`org.purge.done count=${orgs}`)
     } catch (err) {
       console.error(`trash.purge.error code=${err instanceof Error ? err.message : String(err)}`)
     }

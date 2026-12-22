@@ -14,10 +14,10 @@ Feature: Invite codes
     Then the API responds 403
 
   @invite-codes/list @api
-  Scenario: Admins list created codes with totals
-    Given created invite codes
-    When an admin lists them
-    Then the codes and total are returned
+  Scenario: Admins page through every created code
+    Given more invite codes than one page
+    When an admin lists them and follows each next page token
+    Then every code is returned exactly once, newest first
 
   @invite-codes/generate @api
   Scenario: Admins generate a batch of codes
@@ -54,3 +54,30 @@ Feature: Invite codes
     Given a valid unused invite code
     When it is validated
     Then it reports as valid
+
+  @invite-codes/admin-console-visibility @web
+  Scenario: Admin settings shows invite codes only while sign-up needs one
+    Given the effective registration mode is invite-only
+    When an admin opens Admin → Settings
+    Then the invite codes card sits under New user registration
+    And it is absent when registration is open or closed
+
+  @invite-codes/admin-console-manage @web
+  Scenario: Admins manage invite codes from the admin console
+    Given the invite codes card in Admin → Settings
+    When an admin generates codes, copies one, and deletes an unused one
+    Then the list shows each code's status, and delete asks for confirmation first
+
+  @invite-codes/list-redeemer @api
+  Scenario: The list names who redeemed each used code
+    Given an invite code redeemed by a user
+    When an admin lists invite codes
+    Then that code carries the redeeming user's display name and email
+    And a code whose redeeming user was deleted still lists, without a name or email
+
+  @invite-codes/admin-console-redeemer @web
+  Scenario: The admin console shows who redeemed a code
+    Given used invite codes in the invite codes card
+    When an admin views the list
+    Then Used By shows the redeeming user's name, with their email as secondary detail
+    And a code whose redeeming user was deleted reads as a deleted user

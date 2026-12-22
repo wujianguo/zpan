@@ -18,7 +18,9 @@ describe('seed-preview-admin script', () => {
     expect(sql).toContain('ban_expires = NULL')
     expect(sql).toContain('UPDATE account')
     expect(sql).toContain("SET password = 'hash''quoted'")
-    expect(sql).toContain('INSERT INTO account')
+    expect(sql).not.toContain('issuer')
+    expect(sql).toContain('INSERT INTO account (id, account_id, provider_id')
+    expect(sql).toContain("SELECT 'account''quoted', u.id, 'credential'")
     expect(sql).toContain('AND NOT EXISTS')
     expect(sql).not.toContain('BEGIN')
     expect(sql).not.toContain('COMMIT')
@@ -30,10 +32,10 @@ describe('seed-preview-admin script', () => {
       'wrangler',
       'd1',
       'execute',
-      'zpan-db-staging',
+      'PREVIEW_DB',
       '--remote',
-      '--env',
-      'staging',
+      '--config',
+      'wrangler.preview-migrations.json',
       '--file',
       '/tmp/seed.sql',
     ])

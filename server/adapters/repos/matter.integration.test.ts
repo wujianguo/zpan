@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { describe, expect, it } from 'vitest'
 import { orgQuotaEntitlements, orgQuotas } from '../../db/schema.js'
+import { D1_MAX_BOUND_PARAMS } from '../../db/transaction.js'
 import { createTestApp } from '../../test/setup.js'
 import { type ConfirmUploadOptions, confirmUpload as confirmUploadUsecase } from '../../usecases/object'
 import type { UpdateMatterInput } from '../../usecases/ports'
@@ -303,9 +304,9 @@ describe('reserveStorageUsage', () => {
     await db.run(sql`
       INSERT INTO image_hostings (id, org_id, token, path, storage_id, storage_key, size, mime, status, access_count, created_at)
       VALUES
-        ('active-image', ${orgId}, 'ih_active', 'active.png', ${storageId}, 'ih/active.png', 50, 'image/png', 'active', 0, ${now}),
-        ('purged-image', ${orgId}, 'ih_purged', 'purged.png', ${storageId}, 'ih/purged.png', 888, 'image/png', 'active', 0, ${now}),
-        ('draft-image', ${orgId}, 'ih_draft', 'draft.png', ${storageId}, 'ih/draft.png', 70, 'image/png', 'draft', 0, ${now})
+        ('active-image', ${orgId}, 'ImageActive1', 'active.png', ${storageId}, 'ih/active.png', 50, 'image/png', 'active', 0, ${now}),
+        ('purged-image', ${orgId}, 'ImagePurged1', 'purged.png', ${storageId}, 'ih/purged.png', 888, 'image/png', 'active', 0, ${now}),
+        ('draft-image', ${orgId}, 'ImageDraft1', 'draft.png', ${storageId}, 'ih/draft.png', 70, 'image/png', 'draft', 0, ${now})
     `)
     await db.run(sql`UPDATE image_hostings SET purged_at = ${now} WHERE id = 'purged-image'`)
 
@@ -504,15 +505,30 @@ describe('updateMatter', () => {
 
 // ─── listTrashedRoots ─────────────────────────────────────────────────────────
 
+// One deletion stamps every row it trashes with the same trashedAt, and
+// listTrashedRoots groups rows by it, so fixtures never take it from the clock.
+const DELETED_AT = 1_700_000_000_000
+
 async function insertTrashedMatter(
   db: TestDb,
   orgId: string,
-  opts: { id: string; alias: string; name: string; parent: string; dirtype: number; storageId: string },
+  opts: {
+    id: string
+    alias: string
+    name: string
+    parent: string
+    dirtype: number
+    storageId: string
+    trashedAt?: number
+    createdAt?: number
+  },
 ) {
   const now = Date.now()
+  const trashedAt = opts.trashedAt ?? DELETED_AT
+  const createdAt = opts.createdAt ?? DELETED_AT
   await db.run(sql`
     INSERT INTO matters (id, org_id, alias, name, type, size, dirtype, parent, object, storage_id, status, trashed_at, created_at, updated_at)
-    VALUES (${opts.id}, ${orgId}, ${opts.alias}, ${opts.name}, 'text/plain', 0, ${opts.dirtype}, ${opts.parent}, '', ${opts.storageId}, 'active', ${now}, ${now}, ${now})
+    VALUES (${opts.id}, ${orgId}, ${opts.alias}, ${opts.name}, 'text/plain', 0, ${opts.dirtype}, ${opts.parent}, '', ${opts.storageId}, 'active', ${trashedAt}, ${createdAt}, ${now})
   `)
 }
 
@@ -530,6 +546,7 @@ describe('listTrashedRoots', () => {
       parent: '',
       dirtype: 1,
       storageId,
+      trashedAt: DELETED_AT,
     })
     await insertTrashedMatter(db, orgId, {
       id: 'file-in-a',
@@ -538,6 +555,7 @@ describe('listTrashedRoots', () => {
       parent: 'A',
       dirtype: 0,
       storageId,
+      trashedAt: DELETED_AT,
     })
 
     const roots = await listTrashedRoots(db, orgId)
@@ -558,6 +576,7 @@ describe('listTrashedRoots', () => {
       parent: '',
       dirtype: 1,
       storageId,
+      trashedAt: DELETED_AT,
     })
     await insertTrashedMatter(db, orgId, {
       id: 'file-in-b',
@@ -566,6 +585,7 @@ describe('listTrashedRoots', () => {
       parent: 'B',
       dirtype: 0,
       storageId,
+      trashedAt: DELETED_AT,
     })
 
     const roots = await listTrashedRoots(db, orgId)
@@ -574,7 +594,7 @@ describe('listTrashedRoots', () => {
     expect(ids).not.toContain('file-in-b')
   })
 
-  it('returns multiple independent trashed items when none is a descendant of another', async () => {
+  it('orders independent roots by trashed time and then creation time', async () => {
     const { db } = await createTestApp()
     const orgId = nanoid()
     const storageId = await insertStorage(db, { id: 'st-trash3' })
@@ -586,6 +606,8 @@ describe('listTrashedRoots', () => {
       parent: '',
       dirtype: 0,
       storageId,
+      trashedAt: 1_000,
+      createdAt: 1_000,
     })
     await insertTrashedMatter(db, orgId, {
       id: 'item-y',
@@ -594,14 +616,23 @@ describe('listTrashedRoots', () => {
       parent: '',
       dirtype: 0,
       storageId,
+      trashedAt: 2_000,
+      createdAt: 1_000,
+    })
+    await insertTrashedMatter(db, orgId, {
+      id: 'item-z',
+      alias: 'item-z-alias',
+      name: 'Z',
+      parent: '',
+      dirtype: 0,
+      storageId,
+      trashedAt: 2_000,
+      createdAt: 2_000,
     })
 
     const roots = await listTrashedRoots(db, orgId)
-    const ids = roots.map((m) => m.id)
 
-    expect(ids).toContain('item-x')
-    expect(ids).toContain('item-y')
-    expect(roots).toHaveLength(2)
+    expect(roots.map((matter) => matter.id)).toEqual(['item-z', 'item-y', 'item-x'])
   })
 
   it('returns an empty array when no trashed items exist for the org', async () => {
@@ -646,6 +677,7 @@ describe('listTrashedRoots', () => {
       parent: 'Docs',
       dirtype: 1,
       storageId,
+      trashedAt: DELETED_AT,
     })
     await insertTrashedMatter(db, orgId, {
       id: 'file-in-archive',
@@ -654,11 +686,41 @@ describe('listTrashedRoots', () => {
       parent: 'Docs/Archive',
       dirtype: 0,
       storageId,
+      trashedAt: DELETED_AT,
     })
 
     const roots = await listTrashedRoots(db, orgId)
 
     expect(roots).toHaveLength(1)
     expect(roots[0].id).toBe('archive-folder')
+  })
+})
+
+// ─── getMany ──────────────────────────────────────────────────────────────────
+
+describe('getMany', () => {
+  it('returns every matter when the id list is split across statements (#619)', async () => {
+    const { db } = await createTestApp()
+    const orgId = nanoid()
+    const otherOrgId = nanoid()
+    const storageId = await insertStorage(db, { id: 'st-getmany' })
+    const now = Date.now()
+    const ids: string[] = []
+    for (let i = 0; i < D1_MAX_BOUND_PARAMS + 50; i++) {
+      const id = `gm-${i}`
+      ids.push(id)
+      await db.run(sql`
+        INSERT INTO matters (id, org_id, alias, name, type, size, dirtype, parent, object, storage_id, status, created_at, updated_at)
+        VALUES (${id}, ${orgId}, ${`${id}-alias`}, ${`f${i}.txt`}, 'text/plain', 1, 0, '', ${`k/${id}`}, ${storageId}, 'active', ${now}, ${now})
+      `)
+    }
+    await db.run(sql`UPDATE matters SET purged_at = ${now} WHERE id = 'gm-0'`)
+    await db.run(sql`UPDATE matters SET org_id = ${otherOrgId} WHERE id = 'gm-1'`)
+
+    // A duplicate split across chunks must still come back once.
+    const rows = await createMatterRepo(db).getMany(orgId, [...ids, 'gm-2'])
+
+    expect(rows).toHaveLength(ids.length - 2)
+    expect(new Set(rows.map((m) => m.id))).toEqual(new Set(ids.slice(2)))
   })
 })

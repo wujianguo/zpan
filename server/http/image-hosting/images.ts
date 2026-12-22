@@ -1,5 +1,7 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
-import { nanoid } from 'nanoid'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
+import { imageTokenSchema, opaqueIdSchema } from '@shared/schemas'
+import { generateToken } from '../../../shared/ids'
 import {
   ALLOWED_IMAGE_MIMES,
   createIhostImageSchema,
@@ -10,9 +12,7 @@ import {
 import { buildImageUrl, validatePath } from '../../domain/image-hosting'
 import { mapDomainError } from '../../lib/http-errors'
 import { mimeToExt } from '../../lib/mime-utils'
-import { requireAuth, requireTeamRole } from '../../middleware/auth'
-import { requirePermission } from '../../middleware/authz'
-import type { Env } from '../../middleware/platform'
+import { authorize } from '../../middleware/authz'
 import {
   confirmImageHosting,
   getImageHosting,
@@ -27,6 +27,7 @@ import {
   badRequest,
   type ImageHostingRecord,
   notFound,
+  textMessage,
   unauthorized,
   unsupportedMediaType,
 } from '../../usecases/ports'
@@ -37,17 +38,18 @@ import {
   encodeNextPageToken,
   pageQueryFingerprint,
 } from '../page-token'
+import { createRouter } from '../router'
 
 // The stored image's wire shape — timestamps as ISO strings (the record carries
 // them as Date).
 const imageHostingSchema = z
   .object({
-    id: z.string(),
-    orgId: z.string(),
-    token: z.string(),
+    id: opaqueIdSchema,
+    orgId: opaqueIdSchema,
+    token: imageTokenSchema,
     path: z.string(),
     url: z.string(),
-    storageId: z.string(),
+    storageId: opaqueIdSchema,
     storageKey: z.string(),
     size: z.number().int(),
     mime: z.string(),
@@ -78,8 +80,8 @@ function toImageHostingDTO(
 
 const imageDraftSchema = z
   .object({
-    id: z.string(),
-    token: z.string(),
+    id: opaqueIdSchema,
+    token: imageTokenSchema,
     path: z.string(),
     uploadUrl: z.string(),
     storageKey: z.string(),
@@ -92,7 +94,7 @@ const imageListSchema = z
 
 // Derive a storage path from the upload's filename, falling back to a random name.
 function deriveDefaultPath(filename: string, mime: string): string {
-  if (!filename || filename === 'blob') return `image-${nanoid(8)}.${mimeToExt(mime)}`
+  if (!filename || filename === 'blob') return `image-${generateToken(9)}.${mimeToExt(mime)}`
   return filename.replace(/[/\\]/g, '_')
 }
 
@@ -118,14 +120,13 @@ function detectMimeFromBytes(bytes: Uint8Array): string | null {
 }
 
 const presignRoute = authRoute(
-  { access: 'session', minTeamRole: 'editor' },
+  { scopes: [AuthorizationScope.IMAGES_CREATE], minTeamRole: 'editor' },
   {
     operationId: 'presignImageHostingUpload',
     summary: 'Presign an image upload',
     tags: ['Image Hosting'],
     method: 'post',
     path: '/images/presign',
-    middleware: [requireAuth, requireTeamRole('editor')] as const,
     request: jsonBody(createIhostImageSchema),
     responses: {
       201: jsonContent(imageDraftSchema, 'Image upload draft'),
@@ -138,14 +139,13 @@ const presignRoute = authRoute(
 )
 
 const listRoute = authRoute(
-  { access: 'session', minTeamRole: 'viewer' },
+  { scopes: [AuthorizationScope.IMAGES_READ], minTeamRole: 'viewer' },
   {
     operationId: 'listImageHostings',
     summary: 'List hosted images',
     tags: ['Image Hosting'],
     method: 'get',
     path: '/images',
-    middleware: [requireAuth, requireTeamRole('viewer')] as const,
     request: { query: listIhostImagesSchema },
     responses: {
       200: jsonContent(imageListSchema, 'Hosted images'),
@@ -156,15 +156,14 @@ const listRoute = authRoute(
 )
 
 const getRoute = authRoute(
-  { access: 'session', minTeamRole: 'viewer' },
+  { scopes: [AuthorizationScope.IMAGES_READ], minTeamRole: 'viewer' },
   {
     operationId: 'getImageHosting',
     summary: 'Get a hosted image',
     tags: ['Image Hosting'],
     method: 'get',
     path: '/images/{id}',
-    middleware: [requireAuth, requireTeamRole('viewer')] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       200: jsonContent(imageHostingSchema, 'Hosted image'),
       400: errorResponse('No active organization'),
@@ -175,15 +174,14 @@ const getRoute = authRoute(
 )
 
 const confirmRoute = authRoute(
-  { access: 'session', minTeamRole: 'editor' },
+  { scopes: [AuthorizationScope.IMAGES_UPDATE], minTeamRole: 'editor' },
   {
     operationId: 'confirmImageHosting',
     summary: 'Confirm an uploaded image',
     tags: ['Image Hosting'],
     method: 'put',
     path: '/images/{id}/status',
-    middleware: [requireAuth, requireTeamRole('editor')] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       200: jsonContent(imageHostingSchema, 'Confirmed image'),
       400: errorResponse('No active organization'),
@@ -195,15 +193,14 @@ const confirmRoute = authRoute(
 )
 
 const deleteRoute = authRoute(
-  { access: 'session', minTeamRole: 'editor' },
+  { scopes: [AuthorizationScope.IMAGES_DELETE], minTeamRole: 'editor' },
   {
     operationId: 'deleteImageHosting',
     summary: 'Delete a hosted image',
     tags: ['Image Hosting'],
     method: 'delete',
     path: '/images/{id}',
-    middleware: [requireAuth, requireTeamRole('editor')] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       204: { description: 'Deleted' },
       400: errorResponse('No active organization'),
@@ -213,13 +210,13 @@ const deleteRoute = authRoute(
   },
 )
 
-const app = new OpenAPIHono<Env>()
+const app = createRouter()
 
 // POST /images — external-tool upload endpoint (PicGo/ShareX multipart, uPic JSON
 // base64). Tool-oriented and not RESTful, so it stays a plain route, excluded from
 // the OpenAPI document / SDK. Registered as a statement so the `.openapi()` chain
 // below keeps its typing.
-app.post('/images', requirePermission('images', 'upload'), async (c) => {
+app.post('/images', authorize({ scopes: [AuthorizationScope.IMAGES_UPLOAD] }), async (c) => {
   const orgId = c.get('orgId')
   if (!orgId) throw unauthorized()
 
@@ -297,7 +294,7 @@ app.post('/images', requirePermission('images', 'upload'), async (c) => {
 
   const requestedPath = explicitPath || deriveDefaultPath(fileName, mime)
   const pathErr = validatePath(requestedPath)
-  if (pathErr) throw badRequest(`${pathErr.error}: ${pathErr.detail}`)
+  if (pathErr) throw badRequest(textMessage(`${pathErr.error}: ${pathErr.detail}`))
 
   try {
     const result = await uploadImageHosting(c.get('deps'), {
@@ -344,7 +341,7 @@ const ihost = app
         metadata: { maxBytes: String(MAX_IMAGE_SIZE) },
       })
     const pathErr = validatePath(requestedPath)
-    if (pathErr) throw badRequest(`${pathErr.error}: ${pathErr.detail}`)
+    if (pathErr) throw badRequest(textMessage(`${pathErr.error}: ${pathErr.detail}`))
 
     const result = await presignImageHostingUpload(c.get('deps'), { orgId, path: requestedPath, mime, size })
     if (!result.ok) throw result.error

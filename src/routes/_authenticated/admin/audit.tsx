@@ -1,22 +1,24 @@
 import type { AdminAuditEvent } from '@shared/types'
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { ActorIdentity, auditEventActor } from '@/components/actor-identity'
 import { AdminPageHeader } from '@/components/admin/admin-page-header'
 import {
   AUDIT_DEFAULT_PAGE_SIZE,
   AUDIT_FILTER_ALL,
+  AUDIT_PAGE_SIZE_OPTIONS,
   AuditLogFilters,
-  AuditPagination,
   type AuditTimeRange,
   auditActionToFilter,
   auditTimeRangeToFilter,
 } from '@/components/admin/audit-log-controls'
+import { CursorPagination } from '@/components/list/cursor-pagination'
 import { ProBadge } from '@/components/ProBadge'
 import { UpgradeHint } from '@/components/UpgradeHint'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Card } from '@/components/ui/card'
+import { useCursorPager, useStepBackFromEmptyPage } from '@/hooks/use-cursor-pager'
 import { useEntitlement } from '@/hooks/useEntitlement'
 import { type AdminAuditFilter, listAdminAuditLogs } from '@/lib/api'
 
@@ -37,15 +39,6 @@ function relativeTime(timestamp: string | Date): string {
   if (diffDay === 1) return 'yesterday'
   if (diffDay < 30) return `${diffDay}d ago`
   return date.toLocaleDateString()
-}
-
-function userInitials(name: string): string {
-  return name
-    .split(' ')
-    .map((n) => n[0])
-    .join('')
-    .toUpperCase()
-    .slice(0, 2)
 }
 
 function metaDetail(event: AdminAuditEvent, t: (key: string, opts?: Record<string, unknown>) => string): string {
@@ -70,18 +63,13 @@ function metaDetail(event: AdminAuditEvent, t: (key: string, opts?: Record<strin
 function AuditRow({ event }: { event: AdminAuditEvent }) {
   const { t } = useTranslation()
   const createdAt = new Date(event.createdAt as unknown as string | number)
-  const actorLabel = event.user.name || formatActor(event)
   return (
     <div className="flex items-start gap-3 py-3">
-      <Avatar className="h-8 w-8 flex-shrink-0">
-        {event.user.image && <AvatarImage src={event.user.image} alt={event.user.name} />}
-        <AvatarFallback className="text-xs">{userInitials(actorLabel)}</AvatarFallback>
-      </Avatar>
       <div className="min-w-0 flex-1">
-        <p className="text-sm">
-          <span className="font-medium">{actorLabel}</span>{' '}
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <ActorIdentity actor={auditEventActor(event)} />
           <span className="text-muted-foreground">{metaDetail(event, t)}</span>
-        </p>
+        </div>
         <p className="text-xs text-muted-foreground">
           {event.orgName && <span className="mr-1">{event.orgName} ·</span>}
           {relativeTime(createdAt)}
@@ -91,19 +79,10 @@ function AuditRow({ event }: { event: AdminAuditEvent }) {
   )
 }
 
-function formatActor(event: AdminAuditEvent): string {
-  if (event.userId) return event.userId
-  if (event.actorType === 'anonymous') return 'Anonymous'
-  if (event.actorType === 'system') return event.actorRef ? `System:${event.actorRef}` : 'System'
-  if (event.actorType === 'downloader') return event.actorRef ? `Downloader:${event.actorRef}` : 'Downloader'
-  return 'Unknown'
-}
-
 function AuditLogsPage() {
   const { t } = useTranslation()
   const { hasFeature, isLoading: entitlementLoading } = useEntitlement()
   const auditEnabled = hasFeature('audit_log')
-  const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(AUDIT_DEFAULT_PAGE_SIZE)
   const [action, setAction] = useState(AUDIT_FILTER_ALL)
   const [timeRange, setTimeRange] = useState<AuditTimeRange>('all')
@@ -116,29 +95,17 @@ function AuditLogsPage() {
     }
   }, [action, timeRange])
 
-  const { data, isFetching, isPending, error } = useQuery({
-    queryKey: ['admin', 'audit', page, pageSize, action, timeRange],
-    queryFn: () => listAdminAuditLogs(page, pageSize, filter),
+  const pager = useCursorPager(`${pageSize}:${action}:${timeRange}`)
+
+  const { data, isFetching, isPlaceholderData, isPending, error } = useQuery({
+    queryKey: ['admin', 'audit', pageSize, action, timeRange, pager.pageToken],
+    queryFn: () => listAdminAuditLogs({ pageToken: pager.pageToken, pageSize }, filter),
+    placeholderData: keepPreviousData,
     enabled: auditEnabled,
   })
+  useStepBackFromEmptyPage(pager, { data, isFetching, isPlaceholderData })
 
   const items = data?.items ?? []
-  const total = data?.total ?? 0
-
-  function handleActionChange(value: string) {
-    setAction(value)
-    setPage(1)
-  }
-
-  function handleTimeRangeChange(value: AuditTimeRange) {
-    setTimeRange(value)
-    setPage(1)
-  }
-
-  function handlePageSizeChange(value: number) {
-    setPageSize(value)
-    setPage(1)
-  }
 
   return (
     <div className="space-y-4">
@@ -161,8 +128,8 @@ function AuditLogsPage() {
             action={action}
             timeRange={timeRange}
             disabled={isFetching}
-            onActionChange={handleActionChange}
-            onTimeRangeChange={handleTimeRangeChange}
+            onActionChange={setAction}
+            onTimeRangeChange={setTimeRange}
           />
 
           {isPending ? (
@@ -194,13 +161,15 @@ function AuditLogsPage() {
           )}
 
           {!isPending && !error && (
-            <AuditPagination
-              page={page}
+            <CursorPagination
               pageSize={pageSize}
-              total={total}
+              pageSizeOptions={AUDIT_PAGE_SIZE_OPTIONS}
+              hasPrevious={pager.hasPrevious}
+              nextPageToken={data?.nextPageToken}
               disabled={isFetching}
-              onPageChange={setPage}
-              onPageSizeChange={handlePageSizeChange}
+              onPageSizeChange={setPageSize}
+              onPrevious={pager.previous}
+              onNext={pager.next}
             />
           )}
         </div>

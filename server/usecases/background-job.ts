@@ -1,21 +1,43 @@
 // The background-jobs resource usecase (/api/background-jobs). Owns every
 // port call behind the routes: enqueue + dispatch on create, the list/get/cancel
 // reads, and the retry-then-redispatch flow that re-parses a job's stored request
-// so a fresh attempt rides the same archive pipeline.
+// so a fresh attempt rides the same pipeline. runBackgroundJob is the consumer
+// side: it routes a dequeued message to the processor for its job type.
 //
 // BackgroundJobError is thrown by the repo (not_found / not_cancelable /
 // not_retryable) and propagates through these functions untouched; the http
 // handler catches it and maps the code to a status. Org/user resolution stays in
 // the handler as input parsing.
 
-import type { CreateBackgroundJobRequest } from '@shared/schemas'
-import { createBackgroundJobRequestSchema } from '@shared/schemas'
+import type { BackgroundJobRequest, CreateBackgroundJobRequest } from '@shared/schemas'
+import { backgroundJobRequestSchema } from '@shared/schemas'
 import type { BackgroundJob } from '@shared/types'
-import { enqueueArchiveJob } from './archive-processing'
+import { enqueueArchiveJob, processArchiveJob } from './archive-processing'
+import { dispatchBackgroundJob } from './background-job-dispatch'
 // create dispatches on top of enqueueArchiveJob, which reaches across the archive
 // ports, so it forwards the whole Deps; the reads need only the narrow ports.
 import type { Deps } from './deps'
-import type { ListBackgroundJobsOptions } from './ports'
+import { processMediaLibraryScan } from './media-library-scan'
+import type { ActorIdentity, BackgroundJobMessage, ListBackgroundJobsOptions } from './ports'
+import { processTorrentVerify } from './torrents/verify'
+
+type JobType = BackgroundJobRequest['type']
+type JobProcessor<T extends JobType> = (
+  deps: Deps,
+  message: BackgroundJobMessage<Extract<BackgroundJobRequest, { type: T }>>,
+) => Promise<unknown>
+
+const JOB_PROCESSORS: { [T in JobType]: JobProcessor<T> } = {
+  archive_compress: processArchiveJob,
+  archive_extract: processArchiveJob,
+  media_library_scan: processMediaLibraryScan,
+  torrent_verify: processTorrentVerify,
+}
+
+export async function runBackgroundJob(deps: Deps, message: BackgroundJobMessage): Promise<void> {
+  const process = JOB_PROCESSORS[message.request.type] as JobProcessor<JobType>
+  await process(deps, message)
+}
 
 export function listBackgroundJobs(deps: Pick<Deps, 'backgroundJobs'>, orgId: string, opts: ListBackgroundJobsOptions) {
   return deps.backgroundJobs.list(orgId, opts)
@@ -43,23 +65,24 @@ export function cancelBackgroundJob(
 
 export async function createBackgroundJob(
   deps: Deps,
-  params: { orgId: string; userId: string; request: CreateBackgroundJobRequest },
+  params: { orgId: string; userId: string; createdBy: ActorIdentity; request: CreateBackgroundJobRequest },
 ): Promise<BackgroundJob> {
-  const { orgId, userId, request } = params
+  const { orgId, userId, createdBy, request } = params
   const job = await enqueueArchiveJob(deps, { orgId, userId, request })
-  await deps.archiveJobs.dispatch({ orgId, userId, request, jobId: job.id })
+  await dispatchBackgroundJob(deps, { orgId, userId, createdBy, request, jobId: job.id })
   return job
 }
 
 export async function retryBackgroundJob(
-  deps: Pick<Deps, 'backgroundJobs' | 'archiveJobs'>,
+  deps: Pick<Deps, 'backgroundJobs' | 'jobQueue'>,
   orgId: string,
   id: string,
+  createdBy: ActorIdentity,
 ): Promise<BackgroundJob> {
   const job = await deps.backgroundJobs.retry(orgId, id)
-  const request = createBackgroundJobRequestSchema.safeParse(job.metadata)
+  const request = backgroundJobRequestSchema.safeParse(job.metadata)
   if (request.success) {
-    await deps.archiveJobs.dispatch({ orgId, userId: job.userId, request: request.data, jobId: job.id })
+    await dispatchBackgroundJob(deps, { orgId, userId: job.userId, createdBy, request: request.data, jobId: job.id })
   }
   return job
 }

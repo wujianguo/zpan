@@ -1,13 +1,13 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
 import {
   createStorageSchema,
+  opaqueIdSchema,
   pageSchema,
   patchStorageSchema,
   replaceStorageSchema,
   updateStorageEgressBillingSchema,
 } from '@shared/schemas'
-import { requireAdmin } from '../../middleware/auth'
-import type { Env } from '../../middleware/platform'
 import { type StorageRecord, storageNotFound } from '../../usecases/ports'
 import {
   createStorage,
@@ -19,19 +19,18 @@ import {
   updateStorageEgressBilling,
 } from '../../usecases/site/storage'
 import { authRoute, errorResponse, jsonBody, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 
-// Admin storage config. The response intentionally includes the S3 credentials
-// (accessKey/secretKey) so the admin UI can pre-fill the edit form — admin-only.
-// Timestamps are the only Date fields; toStorageDTO serializes them.
+// The access key identifies the configured credential for administrators. The
+// secret key is write-only and is never returned after creation.
 const storageSchema = z
   .object({
-    id: z.string(),
+    id: opaqueIdSchema,
     provider: z.string(),
     bucket: z.string(),
     endpoint: z.string(),
     region: z.string(),
     accessKey: z.string(),
-    secretKey: z.string(),
     filePath: z.string(),
     capacity: z.number().int(),
     egressCreditBillingEnabled: z.boolean(),
@@ -53,8 +52,9 @@ const storageSchema = z
 type StorageDTO = z.infer<typeof storageSchema>
 
 function toStorageDTO(s: StorageRecord): StorageDTO {
+  const { secretKey: _secretKey, ...storage } = s
   return {
-    ...s,
+    ...storage,
     statusCheckedAt: s.statusCheckedAt?.toISOString() ?? null,
     createdAt: s.createdAt.toISOString(),
     updatedAt: s.updatedAt.toISOString(),
@@ -64,27 +64,25 @@ function toStorageDTO(s: StorageRecord): StorageDTO {
 const storageListSchema = pageSchema(storageSchema, 'StorageList')
 
 const listRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.STORAGES_READ], siteRole: 'admin' },
   {
     operationId: 'listStorages',
     summary: 'List storages',
     tags: ['Storages'],
     method: 'get',
     path: '/',
-    middleware: [requireAdmin] as const,
     responses: { 200: jsonContent(storageListSchema, 'Storages') },
   },
 )
 
 const createStorageRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.STORAGES_CREATE], siteRole: 'admin' },
   {
     operationId: 'createStorage',
     summary: 'Create storage',
     tags: ['Storages'],
     method: 'post',
     path: '/',
-    middleware: [requireAdmin] as const,
     request: jsonBody(createStorageSchema),
     responses: {
       201: jsonContent(storageSchema, 'Created storage'),
@@ -94,15 +92,14 @@ const createStorageRoute = authRoute(
 )
 
 const getStorageRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.STORAGES_READ], siteRole: 'admin' },
   {
     operationId: 'getStorage',
     summary: 'Get storage',
     tags: ['Storages'],
     method: 'get',
     path: '/{id}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       200: jsonContent(storageSchema, 'Storage'),
       404: errorResponse('Storage not found'),
@@ -111,15 +108,14 @@ const getStorageRoute = authRoute(
 )
 
 const replaceStorageRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.STORAGES_UPDATE], siteRole: 'admin' },
   {
     operationId: 'replaceStorage',
     summary: 'Replace storage',
     tags: ['Storages'],
     method: 'put',
     path: '/{id}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }), ...jsonBody(replaceStorageSchema) },
+    request: { params: z.object({ id: opaqueIdSchema }), ...jsonBody(replaceStorageSchema) },
     responses: {
       200: jsonContent(storageSchema, 'Replaced storage'),
       402: errorResponse('Feature not available'),
@@ -129,15 +125,14 @@ const replaceStorageRoute = authRoute(
 )
 
 const patchStorageRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.STORAGES_UPDATE], siteRole: 'admin' },
   {
     operationId: 'patchStorage',
     summary: 'Patch storage',
     tags: ['Storages'],
     method: 'patch',
     path: '/{id}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }), ...jsonBody(patchStorageSchema) },
+    request: { params: z.object({ id: opaqueIdSchema }), ...jsonBody(patchStorageSchema) },
     responses: {
       200: jsonContent(storageSchema, 'Updated storage'),
       402: errorResponse('Feature not available'),
@@ -147,15 +142,14 @@ const patchStorageRoute = authRoute(
 )
 
 const updateStorageEgressBillingRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.STORAGES_UPDATE], siteRole: 'admin' },
   {
     operationId: 'updateStorageEgressBilling',
     summary: 'Update storage egress billing',
     tags: ['Storages'],
     method: 'put',
     path: '/{id}/egress-billing',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }), ...jsonBody(updateStorageEgressBillingSchema) },
+    request: { params: z.object({ id: opaqueIdSchema }), ...jsonBody(updateStorageEgressBillingSchema) },
     responses: {
       200: jsonContent(storageSchema, 'Updated storage'),
       402: errorResponse('Feature not available'),
@@ -165,15 +159,14 @@ const updateStorageEgressBillingRoute = authRoute(
 )
 
 const deleteStorageRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.STORAGES_DELETE], siteRole: 'admin' },
   {
     operationId: 'deleteStorage',
     summary: 'Delete storage',
     tags: ['Storages'],
     method: 'delete',
     path: '/{id}',
-    middleware: [requireAdmin] as const,
-    request: { params: z.object({ id: z.string() }) },
+    request: { params: z.object({ id: opaqueIdSchema }) },
     responses: {
       204: { description: 'Deleted storage' },
       404: errorResponse('Storage not found'),
@@ -182,7 +175,7 @@ const deleteStorageRoute = authRoute(
   },
 )
 
-const storages = new OpenAPIHono<Env>()
+const storages = createRouter()
   .openapi(listRoute, async (c) => {
     const result = await listStorages(c.get('deps'))
     const items = result.items.map(toStorageDTO)

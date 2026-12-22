@@ -1,10 +1,11 @@
 import { sql } from 'drizzle-orm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ARCHIVE_QUEUE_BINDING, createArchiveJobsGateway } from '../adapters/gateways/archive-jobs'
+import { BACKGROUND_JOB_QUEUE_BINDING } from '../adapters/gateways/background-job-queue'
 import { S3Service } from '../adapters/gateways/s3'
 import { createBackgroundJobRepo } from '../adapters/repos/background-job'
 import { authedHeaders, createTestApp } from '../test/setup.js'
-import type { ArchiveJobMessage } from '../usecases/ports'
+import { runBackgroundJob } from '../usecases/background-job'
+import type { BackgroundJobMessage } from '../usecases/ports'
 
 type TestDb = Awaited<ReturnType<typeof createTestApp>>['db']
 
@@ -25,9 +26,117 @@ async function getUserOrg(db: TestDb, email: string): Promise<UserOrg> {
   return rows[0]
 }
 
+async function activateTeamWorkspace(
+  app: Awaited<ReturnType<typeof createTestApp>>['app'],
+  db: TestDb,
+  input: { email: string; role: 'viewer' | 'editor' | 'owner'; orgId: string },
+): Promise<{ headers: { Cookie: string; Origin: string }; userId: string }> {
+  const headers = await authedHeaders(app, input.email)
+  const [{ userId }] = await db.all<{ userId: string }>(sql`
+    SELECT id AS userId FROM user WHERE email = ${input.email}
+  `)
+  await db.run(sql`
+    INSERT INTO member (id, organization_id, user_id, role)
+    VALUES (${`member-${input.orgId}-${input.role}`}, ${input.orgId}, ${userId}, ${input.role})
+  `)
+  const active = await app.request('/api/auth/organization/set-active', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ organizationId: input.orgId }),
+  })
+  expect(active.status).toBe(200)
+  const sessionCookie = active.headers
+    .getSetCookie()
+    .map((cookie) => cookie.split(';')[0])
+    .join('; ')
+  return {
+    headers: { ...headers, Cookie: sessionCookie || headers.Cookie },
+    userId,
+  }
+}
+
 describe('background jobs API', () => {
+  it('refuses an archive output name holding a slash [spec: objects/name-one-segment]', async () => {
+    const { app, db } = await createTestApp()
+    const headers = await authedHeaders(app, 'archive-name@example.com')
+    const create = await app.request('/api/background-jobs', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'archive_compress', matterIds: ['test-matter'], outputName: 'a/b.zip' }),
+    })
+    expect(create.status).toBe(400)
+    const body = (await create.json()) as { error: { message: string } }
+    expect(body.error.message).toBe('A name cannot contain / or \\')
+    const jobs = await db.all<{ count: number }>(sql`SELECT count(*) AS count FROM background_jobs`)
+    expect(jobs[0].count).toBe(0)
+  })
+
+  it('rejects preview creation and retries before persisting a job', async () => {
+    const { app, db } = await createTestApp({ ZPAN_ARCHIVE_JOBS_ENABLED: 'false' })
+    const headers = await authedHeaders(app, 'preview-archive@example.com')
+    const create = await app.request('/api/background-jobs', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'archive_compress', matterIds: ['test-matter'] }),
+    })
+    expect(create.status).toBe(503)
+    const retry = await app.request('/api/background-jobs/test-job/retries', { method: 'POST', headers })
+    expect(retry.status).toBe(503)
+    const jobs = await db.all<{ count: number }>(sql`SELECT count(*) AS count FROM background_jobs`)
+    expect(jobs[0].count).toBe(0)
+    const config = await (await app.request('/api/configz')).json()
+    expect(config).toMatchObject({ services: { archive: { enabled: false } } })
+  })
+
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('rejects archive creation and cross-member controls from workspace viewers', async () => {
+    const { app, db } = await createTestApp()
+    const ownerEmail = 'jobs-team-owner@example.com'
+    await authedHeaders(app, ownerEmail)
+    const [{ userId: ownerId }] = await db.all<{ userId: string }>(sql`
+      SELECT id AS userId FROM user WHERE email = ${ownerEmail}
+    `)
+    const orgId = 'jobs-security-team'
+    await db.run(sql`
+      INSERT INTO organization (id, name, slug, metadata)
+      VALUES (${orgId}, 'Jobs Security Team', ${orgId}, '{"type":"team"}')
+    `)
+    await db.run(sql`
+      INSERT INTO member (id, organization_id, user_id, role)
+      VALUES ('member-jobs-security-owner', ${orgId}, ${ownerId}, 'owner')
+    `)
+    const { headers } = await activateTeamWorkspace(app, db, {
+      email: 'jobs-team-viewer@example.com',
+      role: 'viewer',
+      orgId,
+    })
+    const queued = await createBackgroundJobRepo(db).create({ orgId, userId: ownerId, type: 'archive_compress' })
+    const failed = await createBackgroundJobRepo(db).create({
+      orgId,
+      userId: ownerId,
+      type: 'archive_extract',
+      retryable: true,
+    })
+    await createBackgroundJobRepo(db).update(orgId, failed.id, { status: 'failed' })
+
+    const create = await app.request('/api/background-jobs', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'archive_extract', matterId: 'viewer-source' }),
+    })
+    const cancel = await app.request(`/api/background-jobs/${queued.id}/status`, {
+      method: 'PUT',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'canceled' }),
+    })
+    const retry = await app.request(`/api/background-jobs/${failed.id}/retries`, { method: 'POST', headers })
+
+    expect([create.status, cancel.status, retry.status]).toEqual([403, 403, 403])
+    await expect(createBackgroundJobRepo(db).get(orgId, queued.id)).resolves.toMatchObject({ status: 'queued' })
+    await expect(createBackgroundJobRepo(db).get(orgId, failed.id)).resolves.toMatchObject({ status: 'failed' })
   })
 
   it('creates archive jobs through POST and completes them after the response [spec: background-jobs/create-and-complete]', async () => {
@@ -94,9 +203,9 @@ describe('background jobs API', () => {
   })
 
   it('dispatches archive jobs to Cloudflare Queue bindings and lets the consumer complete them [spec: background-jobs/queue-dispatch]', async () => {
-    const messages: ArchiveJobMessage[] = []
-    const queue = { send: async (message: ArchiveJobMessage) => messages.push(message) }
-    const { app, db, platform } = await createTestApp({}, { [ARCHIVE_QUEUE_BINDING]: queue })
+    const messages: BackgroundJobMessage[] = []
+    const queue = { send: async (message: BackgroundJobMessage) => messages.push(message) }
+    const { app, db, deps } = await createTestApp({}, { [BACKGROUND_JOB_QUEUE_BINDING]: queue })
     const headers = await authedHeaders(app, 'jobs-queue@example.com')
     const { orgId } = await getUserOrg(db, 'jobs-queue@example.com')
     await seedStorage(db)
@@ -143,9 +252,10 @@ describe('background jobs API', () => {
     const created = (await res.json()) as { id: string; status: string }
     expect(created.status).toBe('queued')
     expect(messages).toHaveLength(1)
+    expect(messages[0].createdBy).toMatchObject({ type: 'user', issuer: null })
     await expect(createBackgroundJobRepo(db).get(orgId, created.id)).resolves.toMatchObject({ status: 'queued' })
 
-    await createArchiveJobsGateway(platform).runMessage(messages[0])
+    await runBackgroundJob(deps, messages[0])
 
     await expect(createBackgroundJobRepo(db).get(orgId, created.id)).resolves.toMatchObject({
       status: 'completed',
@@ -344,6 +454,55 @@ describe('background jobs API', () => {
     await expect(createBackgroundJobRepo(db).cancel(orgId, retryable.id)).rejects.toMatchObject({
       code: 'not_cancelable',
     })
+  })
+
+  it('fails an archive job whose queue send failed so it stops counting as active [spec: background-jobs/unsent-job-fails]', async () => {
+    const { app, db, deps } = await createTestApp()
+    const headers = await authedHeaders(app, 'jobs-unsent@example.com')
+    const { orgId } = await getUserOrg(db, 'jobs-unsent@example.com')
+    vi.spyOn(deps.jobQueue, 'dispatch').mockRejectedValueOnce(new Error('queue unavailable'))
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const res = await app.request('/api/background-jobs', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'archive_extract', matterId: 'unsent-zip' }),
+    })
+
+    expect(res.status).toBe(500)
+    const { items } = await createBackgroundJobRepo(db).list(orgId, { pageSize: 10 })
+    expect(items.map((job) => [job.type, job.status, job.errorMessage])).toEqual([
+      ['archive_extract', 'failed', 'The job could not be queued'],
+    ])
+    expect((await createBackgroundJobRepo(db).activeSummary(orgId)).count).toBe(0)
+  })
+
+  it('fails a retry whose queue send failed so it stops counting as active [spec: background-jobs/unsent-job-fails]', async () => {
+    const { app, db, deps } = await createTestApp()
+    const headers = await authedHeaders(app, 'jobs-unsent-retry@example.com')
+    const { orgId, userId } = await getUserOrg(db, 'jobs-unsent-retry@example.com')
+    const original = await createBackgroundJobRepo(db).create({
+      orgId,
+      userId,
+      type: 'archive_extract',
+      metadata: { type: 'archive_extract', matterId: 'unsent-zip' },
+      retryable: true,
+    })
+    await createBackgroundJobRepo(db).update(orgId, original.id, { status: 'failed', errorMessage: 'zip_crc_error' })
+    vi.spyOn(deps.jobQueue, 'dispatch').mockRejectedValueOnce(new Error('queue unavailable'))
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const res = await app.request(`/api/background-jobs/${original.id}/retries`, { method: 'POST', headers })
+
+    expect(res.status).toBe(500)
+    const { items } = await createBackgroundJobRepo(db).list(orgId, { pageSize: 10 })
+    expect(
+      items.map((job) => [job.retriedFromJobId === original.id ? 'retry' : 'original', job.status, job.errorMessage]),
+    ).toEqual([
+      ['retry', 'failed', 'The job could not be queued'],
+      ['original', 'failed', 'zip_crc_error'],
+    ])
+    expect((await createBackgroundJobRepo(db).activeSummary(orgId)).count).toBe(0)
   })
 
   it('lets non-domain service errors surface at the route boundary [spec: background-jobs/error-surfacing]', async () => {

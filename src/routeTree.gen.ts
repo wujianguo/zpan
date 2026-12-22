@@ -9,68 +9,85 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as DeviceRouteImport } from './routes/device'
-import { Route as URouteRouteImport } from './routes/u/route'
-import { Route as SRouteRouteImport } from './routes/s/route'
+import { Route as authRouteRouteImport } from './routes/(auth)/route'
 import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
-import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
-import { Route as UUsernameRouteImport } from './routes/u/$username'
-import { Route as StoreCheckoutRouteImport } from './routes/store/checkout'
-import { Route as STokenRouteImport } from './routes/s/$token'
-import { Route as AuthenticatedStorageRouteImport } from './routes/_authenticated/storage'
-import { Route as authSignUpRouteImport } from './routes/(auth)/sign-up'
-import { Route as authSignInRouteImport } from './routes/(auth)/sign-in'
-import { Route as authResetPasswordRouteImport } from './routes/(auth)/reset-password'
+import { Route as DeviceRouteImport } from './routes/device'
+import { Route as OauthRouteRouteImport } from './routes/oauth/route'
+import { Route as SRouteRouteImport } from './routes/s/route'
+import { Route as URouteRouteImport } from './routes/u/route'
 import { Route as authForgotPasswordRouteImport } from './routes/(auth)/forgot-password'
-import { Route as AuthenticatedSettingsRouteRouteImport } from './routes/_authenticated/settings/route'
+import { Route as authResetPasswordRouteImport } from './routes/(auth)/reset-password'
+import { Route as authSignInRouteImport } from './routes/(auth)/sign-in'
+import { Route as authSignUpRouteImport } from './routes/(auth)/sign-up'
+import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
 import { Route as AuthenticatedAdminRouteRouteImport } from './routes/_authenticated/admin/route'
-import { Route as AuthenticatedUsersIndexRouteImport } from './routes/_authenticated/users/index'
-import { Route as AuthenticatedTrashIndexRouteImport } from './routes/_authenticated/trash/index'
-import { Route as AuthenticatedTasksIndexRouteImport } from './routes/_authenticated/tasks/index'
-import { Route as AuthenticatedStoragesIndexRouteImport } from './routes/_authenticated/storages/index'
-import { Route as AuthenticatedSharesIndexRouteImport } from './routes/_authenticated/shares/index'
-import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
-import { Route as AuthenticatedImageHostIndexRouteImport } from './routes/_authenticated/image-host/index'
-import { Route as AuthenticatedFilesIndexRouteImport } from './routes/_authenticated/files/index'
-import { Route as AuthenticatedDownloadsIndexRouteImport } from './routes/_authenticated/downloads/index'
+import { Route as AuthenticatedSettingsRouteRouteImport } from './routes/_authenticated/settings/route'
+import { Route as AuthenticatedStorageRouteImport } from './routes/_authenticated/storage'
+import { Route as OauthConsentRouteImport } from './routes/oauth/consent'
+import { Route as STokenRouteImport } from './routes/s/$token'
+import { Route as StoreCheckoutRouteImport } from './routes/store/checkout'
+import { Route as UUsernameRouteImport } from './routes/u/$username'
 import { Route as AuthenticatedAdminIndexRouteImport } from './routes/_authenticated/admin/index'
-import { Route as AuthenticatedTeamsInviteRouteImport } from './routes/_authenticated/teams/invite'
-import { Route as AuthenticatedSettingsWebdavRouteImport } from './routes/_authenticated/settings/webdav'
-import { Route as AuthenticatedSettingsProfileRouteImport } from './routes/_authenticated/settings/profile'
-import { Route as AuthenticatedSettingsPasswordRouteImport } from './routes/_authenticated/settings/password'
-import { Route as AuthenticatedSettingsApiKeysRouteImport } from './routes/_authenticated/settings/api-keys'
-import { Route as AuthenticatedSettingsAgentAccessRouteImport } from './routes/_authenticated/settings/agent-access'
-import { Route as AuthenticatedAdminLicensingRouteImport } from './routes/_authenticated/admin/licensing'
-import { Route as AuthenticatedAdminDownloadersRouteImport } from './routes/_authenticated/admin/downloaders'
-import { Route as AuthenticatedAdminDashboardRouteImport } from './routes/_authenticated/admin/dashboard'
-import { Route as AuthenticatedAdminAuditRouteImport } from './routes/_authenticated/admin/audit'
-import { Route as AuthenticatedAdminAnnouncementRouteImport } from './routes/_authenticated/admin/announcement'
-import { Route as AuthenticatedAdminAnalyticsRouteImport } from './routes/_authenticated/admin/analytics'
 import { Route as AuthenticatedAdminAboutRouteImport } from './routes/_authenticated/admin/about'
+import { Route as AuthenticatedAdminAnalyticsRouteImport } from './routes/_authenticated/admin/analytics'
+import { Route as AuthenticatedAdminAnnouncementRouteImport } from './routes/_authenticated/admin/announcement'
+import { Route as AuthenticatedAdminAuditRouteImport } from './routes/_authenticated/admin/audit'
+import { Route as AuthenticatedAdminDashboardRouteImport } from './routes/_authenticated/admin/dashboard'
+import { Route as AuthenticatedAdminDownloadersRouteImport } from './routes/_authenticated/admin/downloaders'
+import { Route as AuthenticatedAdminLicensingRouteImport } from './routes/_authenticated/admin/licensing'
+import { Route as AuthenticatedAdminTorrentsRouteImport } from './routes/_authenticated/admin/torrents'
+import { Route as AuthenticatedDownloadsIndexRouteImport } from './routes/_authenticated/downloads/index'
+import { Route as AuthenticatedFilesIndexRouteImport } from './routes/_authenticated/files/index'
+import { Route as AuthenticatedImageHostIndexRouteImport } from './routes/_authenticated/image-host/index'
+import { Route as AuthenticatedMoviesIndexRouteImport } from './routes/_authenticated/movies/index'
+import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
+import { Route as AuthenticatedSettingsApiKeysRouteImport } from './routes/_authenticated/settings/api-keys'
+import { Route as AuthenticatedSettingsOauthAppsRouteImport } from './routes/_authenticated/settings/oauth-apps'
+import { Route as AuthenticatedSettingsPasswordRouteImport } from './routes/_authenticated/settings/password'
+import { Route as AuthenticatedSettingsProfileRouteImport } from './routes/_authenticated/settings/profile'
+import { Route as AuthenticatedSettingsWebdavRouteImport } from './routes/_authenticated/settings/webdav'
+import { Route as AuthenticatedSharesIndexRouteImport } from './routes/_authenticated/shares/index'
+import { Route as AuthenticatedShowsIndexRouteImport } from './routes/_authenticated/shows/index'
+import { Route as AuthenticatedShowsShowIdRouteImport } from './routes/_authenticated/shows/$showId'
+import { Route as AuthenticatedStoragesIndexRouteImport } from './routes/_authenticated/storages/index'
+import { Route as AuthenticatedTasksIndexRouteImport } from './routes/_authenticated/tasks/index'
 import { Route as AuthenticatedTeamsTeamIdRouteRouteImport } from './routes/_authenticated/teams/$teamId/route'
-import { Route as AuthenticatedTeamsTeamIdIndexRouteImport } from './routes/_authenticated/teams/$teamId/index'
-import { Route as AuthenticatedAdminUsersIndexRouteImport } from './routes/_authenticated/admin/users/index'
-import { Route as AuthenticatedAdminTeamsIndexRouteImport } from './routes/_authenticated/admin/teams/index'
-import { Route as AuthenticatedAdminStoragesIndexRouteImport } from './routes/_authenticated/admin/storages/index'
+import { Route as AuthenticatedTeamsInviteRouteImport } from './routes/_authenticated/teams/invite'
+import { Route as AuthenticatedTorrentsIndexRouteImport } from './routes/_authenticated/torrents/index'
+import { Route as AuthenticatedTrashIndexRouteImport } from './routes/_authenticated/trash/index'
+import { Route as AuthenticatedUsersIndexRouteImport } from './routes/_authenticated/users/index'
 import { Route as AuthenticatedAdminSettingsIndexRouteImport } from './routes/_authenticated/admin/settings/index'
-import { Route as AuthenticatedTeamsTeamIdSettingsRouteImport } from './routes/_authenticated/teams/$teamId/settings'
-import { Route as AuthenticatedTeamsTeamIdMembersRouteImport } from './routes/_authenticated/teams/$teamId/members'
-import { Route as AuthenticatedTeamsTeamIdIhostRouteImport } from './routes/_authenticated/teams/$teamId/ihost'
-import { Route as AuthenticatedTeamsTeamIdBillingRouteImport } from './routes/_authenticated/teams/$teamId/billing'
-import { Route as AuthenticatedTeamsTeamIdActivityRouteImport } from './routes/_authenticated/teams/$teamId/activity'
-import { Route as AuthenticatedAdminUsersUserIdRouteImport } from './routes/_authenticated/admin/users/$userId'
-import { Route as AuthenticatedAdminTeamsOrgIdRouteImport } from './routes/_authenticated/admin/teams/$orgId'
-import { Route as AuthenticatedAdminSettingsOauthRouteImport } from './routes/_authenticated/admin/settings/oauth'
 import { Route as AuthenticatedAdminSettingsEmailRouteImport } from './routes/_authenticated/admin/settings/email'
+import { Route as AuthenticatedAdminSettingsOauthRouteImport } from './routes/_authenticated/admin/settings/oauth'
+import { Route as AuthenticatedAdminStoragesIndexRouteImport } from './routes/_authenticated/admin/storages/index'
+import { Route as AuthenticatedAdminTeamsIndexRouteImport } from './routes/_authenticated/admin/teams/index'
+import { Route as AuthenticatedAdminTeamsOrgIdRouteImport } from './routes/_authenticated/admin/teams/$orgId'
+import { Route as AuthenticatedAdminUsersIndexRouteImport } from './routes/_authenticated/admin/users/index'
+import { Route as AuthenticatedAdminUsersUserIdRouteImport } from './routes/_authenticated/admin/users/$userId'
+import { Route as AuthenticatedTeamsTeamIdIndexRouteImport } from './routes/_authenticated/teams/$teamId/index'
+import { Route as AuthenticatedTeamsTeamIdActivityRouteImport } from './routes/_authenticated/teams/$teamId/activity'
+import { Route as AuthenticatedTeamsTeamIdBillingRouteImport } from './routes/_authenticated/teams/$teamId/billing'
+import { Route as AuthenticatedTeamsTeamIdIhostRouteImport } from './routes/_authenticated/teams/$teamId/ihost'
+import { Route as AuthenticatedTeamsTeamIdMembersRouteImport } from './routes/_authenticated/teams/$teamId/members'
+import { Route as AuthenticatedTeamsTeamIdSettingsRouteImport } from './routes/_authenticated/teams/$teamId/settings'
+import { Route as AuthenticatedTeamsTeamIdStremthruRouteImport } from './routes/_authenticated/teams/$teamId/stremthru'
 
+const authRouteRoute = authRouteRouteImport.update({
+  id: '/(auth)',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
+  id: '/_authenticated',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DeviceRoute = DeviceRouteImport.update({
   id: '/device',
   path: '/device',
   getParentRoute: () => rootRouteImport,
 } as any)
-const URouteRoute = URouteRouteImport.update({
-  id: '/u',
-  path: '/u',
+const OauthRouteRoute = OauthRouteRouteImport.update({
+  id: '/oauth',
+  path: '/oauth',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SRouteRoute = SRouteRouteImport.update({
@@ -78,54 +95,40 @@ const SRouteRoute = SRouteRouteImport.update({
   path: '/s',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
-  id: '/_authenticated',
+const URouteRoute = URouteRouteImport.update({
+  id: '/u',
+  path: '/u',
   getParentRoute: () => rootRouteImport,
+} as any)
+const authForgotPasswordRoute = authForgotPasswordRouteImport.update({
+  id: '/forgot-password',
+  path: '/forgot-password',
+  getParentRoute: () => authRouteRoute,
+} as any)
+const authResetPasswordRoute = authResetPasswordRouteImport.update({
+  id: '/reset-password',
+  path: '/reset-password',
+  getParentRoute: () => authRouteRoute,
+} as any)
+const authSignInRoute = authSignInRouteImport.update({
+  id: '/sign-in',
+  path: '/sign-in',
+  getParentRoute: () => authRouteRoute,
+} as any)
+const authSignUpRoute = authSignUpRouteImport.update({
+  id: '/sign-up',
+  path: '/sign-up',
+  getParentRoute: () => authRouteRoute,
 } as any)
 const AuthenticatedIndexRoute = AuthenticatedIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const UUsernameRoute = UUsernameRouteImport.update({
-  id: '/$username',
-  path: '/$username',
-  getParentRoute: () => URouteRoute,
-} as any)
-const StoreCheckoutRoute = StoreCheckoutRouteImport.update({
-  id: '/store/checkout',
-  path: '/store/checkout',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const STokenRoute = STokenRouteImport.update({
-  id: '/$token',
-  path: '/$token',
-  getParentRoute: () => SRouteRoute,
-} as any)
-const AuthenticatedStorageRoute = AuthenticatedStorageRouteImport.update({
-  id: '/storage',
-  path: '/storage',
+const AuthenticatedAdminRouteRoute = AuthenticatedAdminRouteRouteImport.update({
+  id: '/admin',
+  path: '/admin',
   getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const authSignUpRoute = authSignUpRouteImport.update({
-  id: '/(auth)/sign-up',
-  path: '/sign-up',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const authSignInRoute = authSignInRouteImport.update({
-  id: '/(auth)/sign-in',
-  path: '/sign-in',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const authResetPasswordRoute = authResetPasswordRouteImport.update({
-  id: '/(auth)/reset-password',
-  path: '/reset-password',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const authForgotPasswordRoute = authForgotPasswordRouteImport.update({
-  id: '/(auth)/forgot-password',
-  path: '/forgot-password',
-  getParentRoute: () => rootRouteImport,
 } as any)
 const AuthenticatedSettingsRouteRoute =
   AuthenticatedSettingsRouteRouteImport.update({
@@ -133,106 +136,62 @@ const AuthenticatedSettingsRouteRoute =
     path: '/settings',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedAdminRouteRoute = AuthenticatedAdminRouteRouteImport.update({
-  id: '/admin',
-  path: '/admin',
+const AuthenticatedStorageRoute = AuthenticatedStorageRouteImport.update({
+  id: '/storage',
+  path: '/storage',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedUsersIndexRoute = AuthenticatedUsersIndexRouteImport.update({
-  id: '/users/',
-  path: '/users/',
-  getParentRoute: () => AuthenticatedRouteRoute,
+const OauthConsentRoute = OauthConsentRouteImport.update({
+  id: '/consent',
+  path: '/consent',
+  getParentRoute: () => OauthRouteRoute,
 } as any)
-const AuthenticatedTrashIndexRoute = AuthenticatedTrashIndexRouteImport.update({
-  id: '/trash/',
-  path: '/trash/',
-  getParentRoute: () => AuthenticatedRouteRoute,
+const STokenRoute = STokenRouteImport.update({
+  id: '/$token',
+  path: '/$token',
+  getParentRoute: () => SRouteRoute,
 } as any)
-const AuthenticatedTasksIndexRoute = AuthenticatedTasksIndexRouteImport.update({
-  id: '/tasks/',
-  path: '/tasks/',
-  getParentRoute: () => AuthenticatedRouteRoute,
+const StoreCheckoutRoute = StoreCheckoutRouteImport.update({
+  id: '/store/checkout',
+  path: '/store/checkout',
+  getParentRoute: () => rootRouteImport,
 } as any)
-const AuthenticatedStoragesIndexRoute =
-  AuthenticatedStoragesIndexRouteImport.update({
-    id: '/storages/',
-    path: '/storages/',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedSharesIndexRoute =
-  AuthenticatedSharesIndexRouteImport.update({
-    id: '/shares/',
-    path: '/shares/',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedSettingsIndexRoute =
-  AuthenticatedSettingsIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthenticatedSettingsRouteRoute,
-  } as any)
-const AuthenticatedImageHostIndexRoute =
-  AuthenticatedImageHostIndexRouteImport.update({
-    id: '/image-host/',
-    path: '/image-host/',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedFilesIndexRoute = AuthenticatedFilesIndexRouteImport.update({
-  id: '/files/',
-  path: '/files/',
-  getParentRoute: () => AuthenticatedRouteRoute,
+const UUsernameRoute = UUsernameRouteImport.update({
+  id: '/$username',
+  path: '/$username',
+  getParentRoute: () => URouteRoute,
 } as any)
-const AuthenticatedDownloadsIndexRoute =
-  AuthenticatedDownloadsIndexRouteImport.update({
-    id: '/downloads/',
-    path: '/downloads/',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
 const AuthenticatedAdminIndexRoute = AuthenticatedAdminIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => AuthenticatedAdminRouteRoute,
 } as any)
-const AuthenticatedTeamsInviteRoute =
-  AuthenticatedTeamsInviteRouteImport.update({
-    id: '/teams/invite',
-    path: '/teams/invite',
-    getParentRoute: () => AuthenticatedRouteRoute,
+const AuthenticatedAdminAboutRoute = AuthenticatedAdminAboutRouteImport.update({
+  id: '/about',
+  path: '/about',
+  getParentRoute: () => AuthenticatedAdminRouteRoute,
+} as any)
+const AuthenticatedAdminAnalyticsRoute =
+  AuthenticatedAdminAnalyticsRouteImport.update({
+    id: '/analytics',
+    path: '/analytics',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
   } as any)
-const AuthenticatedSettingsWebdavRoute =
-  AuthenticatedSettingsWebdavRouteImport.update({
-    id: '/webdav',
-    path: '/webdav',
-    getParentRoute: () => AuthenticatedSettingsRouteRoute,
+const AuthenticatedAdminAnnouncementRoute =
+  AuthenticatedAdminAnnouncementRouteImport.update({
+    id: '/announcement',
+    path: '/announcement',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
   } as any)
-const AuthenticatedSettingsProfileRoute =
-  AuthenticatedSettingsProfileRouteImport.update({
-    id: '/profile',
-    path: '/profile',
-    getParentRoute: () => AuthenticatedSettingsRouteRoute,
-  } as any)
-const AuthenticatedSettingsPasswordRoute =
-  AuthenticatedSettingsPasswordRouteImport.update({
-    id: '/password',
-    path: '/password',
-    getParentRoute: () => AuthenticatedSettingsRouteRoute,
-  } as any)
-const AuthenticatedSettingsApiKeysRoute =
-  AuthenticatedSettingsApiKeysRouteImport.update({
-    id: '/api-keys',
-    path: '/api-keys',
-    getParentRoute: () => AuthenticatedSettingsRouteRoute,
-  } as any)
-const AuthenticatedSettingsAgentAccessRoute =
-  AuthenticatedSettingsAgentAccessRouteImport.update({
-    id: '/agent-access',
-    path: '/agent-access',
-    getParentRoute: () => AuthenticatedSettingsRouteRoute,
-  } as any)
-const AuthenticatedAdminLicensingRoute =
-  AuthenticatedAdminLicensingRouteImport.update({
-    id: '/licensing',
-    path: '/licensing',
+const AuthenticatedAdminAuditRoute = AuthenticatedAdminAuditRouteImport.update({
+  id: '/audit',
+  path: '/audit',
+  getParentRoute: () => AuthenticatedAdminRouteRoute,
+} as any)
+const AuthenticatedAdminDashboardRoute =
+  AuthenticatedAdminDashboardRouteImport.update({
+    id: '/dashboard',
+    path: '/dashboard',
     getParentRoute: () => AuthenticatedAdminRouteRoute,
   } as any)
 const AuthenticatedAdminDownloadersRoute =
@@ -241,33 +200,104 @@ const AuthenticatedAdminDownloadersRoute =
     path: '/downloaders',
     getParentRoute: () => AuthenticatedAdminRouteRoute,
   } as any)
-const AuthenticatedAdminDashboardRoute =
-  AuthenticatedAdminDashboardRouteImport.update({
-    id: '/dashboard',
-    path: '/dashboard',
+const AuthenticatedAdminLicensingRoute =
+  AuthenticatedAdminLicensingRouteImport.update({
+    id: '/licensing',
+    path: '/licensing',
     getParentRoute: () => AuthenticatedAdminRouteRoute,
   } as any)
-const AuthenticatedAdminAuditRoute = AuthenticatedAdminAuditRouteImport.update({
-  id: '/audit',
-  path: '/audit',
-  getParentRoute: () => AuthenticatedAdminRouteRoute,
+const AuthenticatedAdminTorrentsRoute =
+  AuthenticatedAdminTorrentsRouteImport.update({
+    id: '/torrents',
+    path: '/torrents',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
+  } as any)
+const AuthenticatedDownloadsIndexRoute =
+  AuthenticatedDownloadsIndexRouteImport.update({
+    id: '/downloads/',
+    path: '/downloads/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedFilesIndexRoute = AuthenticatedFilesIndexRouteImport.update({
+  id: '/files/',
+  path: '/files/',
+  getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedAdminAnnouncementRoute =
-  AuthenticatedAdminAnnouncementRouteImport.update({
-    id: '/announcement',
-    path: '/announcement',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
+const AuthenticatedImageHostIndexRoute =
+  AuthenticatedImageHostIndexRouteImport.update({
+    id: '/image-host/',
+    path: '/image-host/',
+    getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedAdminAnalyticsRoute =
-  AuthenticatedAdminAnalyticsRouteImport.update({
-    id: '/analytics',
-    path: '/analytics',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
+const AuthenticatedMoviesIndexRoute =
+  AuthenticatedMoviesIndexRouteImport.update({
+    id: '/movies/',
+    path: '/movies/',
+    getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedAdminAboutRoute = AuthenticatedAdminAboutRouteImport.update({
-  id: '/about',
-  path: '/about',
-  getParentRoute: () => AuthenticatedAdminRouteRoute,
+const AuthenticatedSettingsIndexRoute =
+  AuthenticatedSettingsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthenticatedSettingsRouteRoute,
+  } as any)
+const AuthenticatedSettingsApiKeysRoute =
+  AuthenticatedSettingsApiKeysRouteImport.update({
+    id: '/api-keys',
+    path: '/api-keys',
+    getParentRoute: () => AuthenticatedSettingsRouteRoute,
+  } as any)
+const AuthenticatedSettingsOauthAppsRoute =
+  AuthenticatedSettingsOauthAppsRouteImport.update({
+    id: '/oauth-apps',
+    path: '/oauth-apps',
+    getParentRoute: () => AuthenticatedSettingsRouteRoute,
+  } as any)
+const AuthenticatedSettingsPasswordRoute =
+  AuthenticatedSettingsPasswordRouteImport.update({
+    id: '/password',
+    path: '/password',
+    getParentRoute: () => AuthenticatedSettingsRouteRoute,
+  } as any)
+const AuthenticatedSettingsProfileRoute =
+  AuthenticatedSettingsProfileRouteImport.update({
+    id: '/profile',
+    path: '/profile',
+    getParentRoute: () => AuthenticatedSettingsRouteRoute,
+  } as any)
+const AuthenticatedSettingsWebdavRoute =
+  AuthenticatedSettingsWebdavRouteImport.update({
+    id: '/webdav',
+    path: '/webdav',
+    getParentRoute: () => AuthenticatedSettingsRouteRoute,
+  } as any)
+const AuthenticatedSharesIndexRoute =
+  AuthenticatedSharesIndexRouteImport.update({
+    id: '/shares/',
+    path: '/shares/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedShowsIndexRoute = AuthenticatedShowsIndexRouteImport.update({
+  id: '/shows/',
+  path: '/shows/',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedShowsShowIdRoute =
+  AuthenticatedShowsShowIdRouteImport.update({
+    id: '/shows/$showId',
+    path: '/shows/$showId',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedStoragesIndexRoute =
+  AuthenticatedStoragesIndexRouteImport.update({
+    id: '/storages/',
+    path: '/storages/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedTasksIndexRoute = AuthenticatedTasksIndexRouteImport.update({
+  id: '/tasks/',
+  path: '/tasks/',
+  getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedTeamsTeamIdRouteRoute =
   AuthenticatedTeamsTeamIdRouteRouteImport.update({
@@ -275,82 +305,32 @@ const AuthenticatedTeamsTeamIdRouteRoute =
     path: '/teams/$teamId',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedTeamsTeamIdIndexRoute =
-  AuthenticatedTeamsTeamIdIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+const AuthenticatedTeamsInviteRoute =
+  AuthenticatedTeamsInviteRouteImport.update({
+    id: '/teams/invite',
+    path: '/teams/invite',
+    getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedAdminUsersIndexRoute =
-  AuthenticatedAdminUsersIndexRouteImport.update({
-    id: '/users/',
-    path: '/users/',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
+const AuthenticatedTorrentsIndexRoute =
+  AuthenticatedTorrentsIndexRouteImport.update({
+    id: '/torrents/',
+    path: '/torrents/',
+    getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedAdminTeamsIndexRoute =
-  AuthenticatedAdminTeamsIndexRouteImport.update({
-    id: '/teams/',
-    path: '/teams/',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
-  } as any)
-const AuthenticatedAdminStoragesIndexRoute =
-  AuthenticatedAdminStoragesIndexRouteImport.update({
-    id: '/storages/',
-    path: '/storages/',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
-  } as any)
+const AuthenticatedTrashIndexRoute = AuthenticatedTrashIndexRouteImport.update({
+  id: '/trash/',
+  path: '/trash/',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedUsersIndexRoute = AuthenticatedUsersIndexRouteImport.update({
+  id: '/users/',
+  path: '/users/',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedAdminSettingsIndexRoute =
   AuthenticatedAdminSettingsIndexRouteImport.update({
     id: '/settings/',
     path: '/settings/',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
-  } as any)
-const AuthenticatedTeamsTeamIdSettingsRoute =
-  AuthenticatedTeamsTeamIdSettingsRouteImport.update({
-    id: '/settings',
-    path: '/settings',
-    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
-  } as any)
-const AuthenticatedTeamsTeamIdMembersRoute =
-  AuthenticatedTeamsTeamIdMembersRouteImport.update({
-    id: '/members',
-    path: '/members',
-    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
-  } as any)
-const AuthenticatedTeamsTeamIdIhostRoute =
-  AuthenticatedTeamsTeamIdIhostRouteImport.update({
-    id: '/ihost',
-    path: '/ihost',
-    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
-  } as any)
-const AuthenticatedTeamsTeamIdBillingRoute =
-  AuthenticatedTeamsTeamIdBillingRouteImport.update({
-    id: '/billing',
-    path: '/billing',
-    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
-  } as any)
-const AuthenticatedTeamsTeamIdActivityRoute =
-  AuthenticatedTeamsTeamIdActivityRouteImport.update({
-    id: '/activity',
-    path: '/activity',
-    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
-  } as any)
-const AuthenticatedAdminUsersUserIdRoute =
-  AuthenticatedAdminUsersUserIdRouteImport.update({
-    id: '/users/$userId',
-    path: '/users/$userId',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
-  } as any)
-const AuthenticatedAdminTeamsOrgIdRoute =
-  AuthenticatedAdminTeamsOrgIdRouteImport.update({
-    id: '/teams/$orgId',
-    path: '/teams/$orgId',
-    getParentRoute: () => AuthenticatedAdminRouteRoute,
-  } as any)
-const AuthenticatedAdminSettingsOauthRoute =
-  AuthenticatedAdminSettingsOauthRouteImport.update({
-    id: '/settings/oauth',
-    path: '/settings/oauth',
     getParentRoute: () => AuthenticatedAdminRouteRoute,
   } as any)
 const AuthenticatedAdminSettingsEmailRoute =
@@ -359,9 +339,88 @@ const AuthenticatedAdminSettingsEmailRoute =
     path: '/settings/email',
     getParentRoute: () => AuthenticatedAdminRouteRoute,
   } as any)
+const AuthenticatedAdminSettingsOauthRoute =
+  AuthenticatedAdminSettingsOauthRouteImport.update({
+    id: '/settings/oauth',
+    path: '/settings/oauth',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
+  } as any)
+const AuthenticatedAdminStoragesIndexRoute =
+  AuthenticatedAdminStoragesIndexRouteImport.update({
+    id: '/storages/',
+    path: '/storages/',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
+  } as any)
+const AuthenticatedAdminTeamsIndexRoute =
+  AuthenticatedAdminTeamsIndexRouteImport.update({
+    id: '/teams/',
+    path: '/teams/',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
+  } as any)
+const AuthenticatedAdminTeamsOrgIdRoute =
+  AuthenticatedAdminTeamsOrgIdRouteImport.update({
+    id: '/teams/$orgId',
+    path: '/teams/$orgId',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
+  } as any)
+const AuthenticatedAdminUsersIndexRoute =
+  AuthenticatedAdminUsersIndexRouteImport.update({
+    id: '/users/',
+    path: '/users/',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
+  } as any)
+const AuthenticatedAdminUsersUserIdRoute =
+  AuthenticatedAdminUsersUserIdRouteImport.update({
+    id: '/users/$userId',
+    path: '/users/$userId',
+    getParentRoute: () => AuthenticatedAdminRouteRoute,
+  } as any)
+const AuthenticatedTeamsTeamIdIndexRoute =
+  AuthenticatedTeamsTeamIdIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+  } as any)
+const AuthenticatedTeamsTeamIdActivityRoute =
+  AuthenticatedTeamsTeamIdActivityRouteImport.update({
+    id: '/activity',
+    path: '/activity',
+    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+  } as any)
+const AuthenticatedTeamsTeamIdBillingRoute =
+  AuthenticatedTeamsTeamIdBillingRouteImport.update({
+    id: '/billing',
+    path: '/billing',
+    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+  } as any)
+const AuthenticatedTeamsTeamIdIhostRoute =
+  AuthenticatedTeamsTeamIdIhostRouteImport.update({
+    id: '/ihost',
+    path: '/ihost',
+    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+  } as any)
+const AuthenticatedTeamsTeamIdMembersRoute =
+  AuthenticatedTeamsTeamIdMembersRouteImport.update({
+    id: '/members',
+    path: '/members',
+    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+  } as any)
+const AuthenticatedTeamsTeamIdSettingsRoute =
+  AuthenticatedTeamsTeamIdSettingsRouteImport.update({
+    id: '/settings',
+    path: '/settings',
+    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+  } as any)
+const AuthenticatedTeamsTeamIdStremthruRoute =
+  AuthenticatedTeamsTeamIdStremthruRouteImport.update({
+    id: '/stremthru',
+    path: '/stremthru',
+    getParentRoute: () => AuthenticatedTeamsTeamIdRouteRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AuthenticatedIndexRoute
+  '/oauth': typeof OauthRouteRouteWithChildren
   '/s': typeof SRouteRouteWithChildren
   '/u': typeof URouteRouteWithChildren
   '/device': typeof DeviceRoute
@@ -372,6 +431,7 @@ export interface FileRoutesByFullPath {
   '/sign-in': typeof authSignInRoute
   '/sign-up': typeof authSignUpRoute
   '/storage': typeof AuthenticatedStorageRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/s/$token': typeof STokenRoute
   '/store/checkout': typeof StoreCheckoutRoute
   '/u/$username': typeof UUsernameRoute
@@ -383,20 +443,25 @@ export interface FileRoutesByFullPath {
   '/admin/dashboard': typeof AuthenticatedAdminDashboardRoute
   '/admin/downloaders': typeof AuthenticatedAdminDownloadersRoute
   '/admin/licensing': typeof AuthenticatedAdminLicensingRoute
-  '/settings/agent-access': typeof AuthenticatedSettingsAgentAccessRoute
+  '/admin/torrents': typeof AuthenticatedAdminTorrentsRoute
   '/settings/api-keys': typeof AuthenticatedSettingsApiKeysRoute
+  '/settings/oauth-apps': typeof AuthenticatedSettingsOauthAppsRoute
   '/settings/password': typeof AuthenticatedSettingsPasswordRoute
   '/settings/profile': typeof AuthenticatedSettingsProfileRoute
   '/settings/webdav': typeof AuthenticatedSettingsWebdavRoute
+  '/shows/$showId': typeof AuthenticatedShowsShowIdRoute
   '/teams/invite': typeof AuthenticatedTeamsInviteRoute
   '/admin/': typeof AuthenticatedAdminIndexRoute
   '/downloads/': typeof AuthenticatedDownloadsIndexRoute
   '/files/': typeof AuthenticatedFilesIndexRoute
   '/image-host/': typeof AuthenticatedImageHostIndexRoute
+  '/movies/': typeof AuthenticatedMoviesIndexRoute
   '/settings/': typeof AuthenticatedSettingsIndexRoute
   '/shares/': typeof AuthenticatedSharesIndexRoute
+  '/shows/': typeof AuthenticatedShowsIndexRoute
   '/storages/': typeof AuthenticatedStoragesIndexRoute
   '/tasks/': typeof AuthenticatedTasksIndexRoute
+  '/torrents/': typeof AuthenticatedTorrentsIndexRoute
   '/trash/': typeof AuthenticatedTrashIndexRoute
   '/users/': typeof AuthenticatedUsersIndexRoute
   '/admin/settings/email': typeof AuthenticatedAdminSettingsEmailRoute
@@ -408,6 +473,7 @@ export interface FileRoutesByFullPath {
   '/teams/$teamId/ihost': typeof AuthenticatedTeamsTeamIdIhostRoute
   '/teams/$teamId/members': typeof AuthenticatedTeamsTeamIdMembersRoute
   '/teams/$teamId/settings': typeof AuthenticatedTeamsTeamIdSettingsRoute
+  '/teams/$teamId/stremthru': typeof AuthenticatedTeamsTeamIdStremthruRoute
   '/admin/settings/': typeof AuthenticatedAdminSettingsIndexRoute
   '/admin/storages/': typeof AuthenticatedAdminStoragesIndexRoute
   '/admin/teams/': typeof AuthenticatedAdminTeamsIndexRoute
@@ -415,6 +481,7 @@ export interface FileRoutesByFullPath {
   '/teams/$teamId/': typeof AuthenticatedTeamsTeamIdIndexRoute
 }
 export interface FileRoutesByTo {
+  '/oauth': typeof OauthRouteRouteWithChildren
   '/s': typeof SRouteRouteWithChildren
   '/u': typeof URouteRouteWithChildren
   '/device': typeof DeviceRoute
@@ -423,6 +490,7 @@ export interface FileRoutesByTo {
   '/sign-in': typeof authSignInRoute
   '/sign-up': typeof authSignUpRoute
   '/storage': typeof AuthenticatedStorageRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/s/$token': typeof STokenRoute
   '/store/checkout': typeof StoreCheckoutRoute
   '/u/$username': typeof UUsernameRoute
@@ -434,20 +502,25 @@ export interface FileRoutesByTo {
   '/admin/dashboard': typeof AuthenticatedAdminDashboardRoute
   '/admin/downloaders': typeof AuthenticatedAdminDownloadersRoute
   '/admin/licensing': typeof AuthenticatedAdminLicensingRoute
-  '/settings/agent-access': typeof AuthenticatedSettingsAgentAccessRoute
+  '/admin/torrents': typeof AuthenticatedAdminTorrentsRoute
   '/settings/api-keys': typeof AuthenticatedSettingsApiKeysRoute
+  '/settings/oauth-apps': typeof AuthenticatedSettingsOauthAppsRoute
   '/settings/password': typeof AuthenticatedSettingsPasswordRoute
   '/settings/profile': typeof AuthenticatedSettingsProfileRoute
   '/settings/webdav': typeof AuthenticatedSettingsWebdavRoute
+  '/shows/$showId': typeof AuthenticatedShowsShowIdRoute
   '/teams/invite': typeof AuthenticatedTeamsInviteRoute
   '/admin': typeof AuthenticatedAdminIndexRoute
   '/downloads': typeof AuthenticatedDownloadsIndexRoute
   '/files': typeof AuthenticatedFilesIndexRoute
   '/image-host': typeof AuthenticatedImageHostIndexRoute
+  '/movies': typeof AuthenticatedMoviesIndexRoute
   '/settings': typeof AuthenticatedSettingsIndexRoute
   '/shares': typeof AuthenticatedSharesIndexRoute
+  '/shows': typeof AuthenticatedShowsIndexRoute
   '/storages': typeof AuthenticatedStoragesIndexRoute
   '/tasks': typeof AuthenticatedTasksIndexRoute
+  '/torrents': typeof AuthenticatedTorrentsIndexRoute
   '/trash': typeof AuthenticatedTrashIndexRoute
   '/users': typeof AuthenticatedUsersIndexRoute
   '/admin/settings/email': typeof AuthenticatedAdminSettingsEmailRoute
@@ -459,6 +532,7 @@ export interface FileRoutesByTo {
   '/teams/$teamId/ihost': typeof AuthenticatedTeamsTeamIdIhostRoute
   '/teams/$teamId/members': typeof AuthenticatedTeamsTeamIdMembersRoute
   '/teams/$teamId/settings': typeof AuthenticatedTeamsTeamIdSettingsRoute
+  '/teams/$teamId/stremthru': typeof AuthenticatedTeamsTeamIdStremthruRoute
   '/admin/settings': typeof AuthenticatedAdminSettingsIndexRoute
   '/admin/storages': typeof AuthenticatedAdminStoragesIndexRoute
   '/admin/teams': typeof AuthenticatedAdminTeamsIndexRoute
@@ -467,7 +541,9 @@ export interface FileRoutesByTo {
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
+  '/(auth)': typeof authRouteRouteWithChildren
   '/_authenticated': typeof AuthenticatedRouteRouteWithChildren
+  '/oauth': typeof OauthRouteRouteWithChildren
   '/s': typeof SRouteRouteWithChildren
   '/u': typeof URouteRouteWithChildren
   '/device': typeof DeviceRoute
@@ -478,6 +554,7 @@ export interface FileRoutesById {
   '/(auth)/sign-in': typeof authSignInRoute
   '/(auth)/sign-up': typeof authSignUpRoute
   '/_authenticated/storage': typeof AuthenticatedStorageRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/s/$token': typeof STokenRoute
   '/store/checkout': typeof StoreCheckoutRoute
   '/u/$username': typeof UUsernameRoute
@@ -490,20 +567,25 @@ export interface FileRoutesById {
   '/_authenticated/admin/dashboard': typeof AuthenticatedAdminDashboardRoute
   '/_authenticated/admin/downloaders': typeof AuthenticatedAdminDownloadersRoute
   '/_authenticated/admin/licensing': typeof AuthenticatedAdminLicensingRoute
-  '/_authenticated/settings/agent-access': typeof AuthenticatedSettingsAgentAccessRoute
+  '/_authenticated/admin/torrents': typeof AuthenticatedAdminTorrentsRoute
   '/_authenticated/settings/api-keys': typeof AuthenticatedSettingsApiKeysRoute
+  '/_authenticated/settings/oauth-apps': typeof AuthenticatedSettingsOauthAppsRoute
   '/_authenticated/settings/password': typeof AuthenticatedSettingsPasswordRoute
   '/_authenticated/settings/profile': typeof AuthenticatedSettingsProfileRoute
   '/_authenticated/settings/webdav': typeof AuthenticatedSettingsWebdavRoute
+  '/_authenticated/shows/$showId': typeof AuthenticatedShowsShowIdRoute
   '/_authenticated/teams/invite': typeof AuthenticatedTeamsInviteRoute
   '/_authenticated/admin/': typeof AuthenticatedAdminIndexRoute
   '/_authenticated/downloads/': typeof AuthenticatedDownloadsIndexRoute
   '/_authenticated/files/': typeof AuthenticatedFilesIndexRoute
   '/_authenticated/image-host/': typeof AuthenticatedImageHostIndexRoute
+  '/_authenticated/movies/': typeof AuthenticatedMoviesIndexRoute
   '/_authenticated/settings/': typeof AuthenticatedSettingsIndexRoute
   '/_authenticated/shares/': typeof AuthenticatedSharesIndexRoute
+  '/_authenticated/shows/': typeof AuthenticatedShowsIndexRoute
   '/_authenticated/storages/': typeof AuthenticatedStoragesIndexRoute
   '/_authenticated/tasks/': typeof AuthenticatedTasksIndexRoute
+  '/_authenticated/torrents/': typeof AuthenticatedTorrentsIndexRoute
   '/_authenticated/trash/': typeof AuthenticatedTrashIndexRoute
   '/_authenticated/users/': typeof AuthenticatedUsersIndexRoute
   '/_authenticated/admin/settings/email': typeof AuthenticatedAdminSettingsEmailRoute
@@ -515,6 +597,7 @@ export interface FileRoutesById {
   '/_authenticated/teams/$teamId/ihost': typeof AuthenticatedTeamsTeamIdIhostRoute
   '/_authenticated/teams/$teamId/members': typeof AuthenticatedTeamsTeamIdMembersRoute
   '/_authenticated/teams/$teamId/settings': typeof AuthenticatedTeamsTeamIdSettingsRoute
+  '/_authenticated/teams/$teamId/stremthru': typeof AuthenticatedTeamsTeamIdStremthruRoute
   '/_authenticated/admin/settings/': typeof AuthenticatedAdminSettingsIndexRoute
   '/_authenticated/admin/storages/': typeof AuthenticatedAdminStoragesIndexRoute
   '/_authenticated/admin/teams/': typeof AuthenticatedAdminTeamsIndexRoute
@@ -525,6 +608,7 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/oauth'
     | '/s'
     | '/u'
     | '/device'
@@ -535,6 +619,7 @@ export interface FileRouteTypes {
     | '/sign-in'
     | '/sign-up'
     | '/storage'
+    | '/oauth/consent'
     | '/s/$token'
     | '/store/checkout'
     | '/u/$username'
@@ -546,20 +631,25 @@ export interface FileRouteTypes {
     | '/admin/dashboard'
     | '/admin/downloaders'
     | '/admin/licensing'
-    | '/settings/agent-access'
+    | '/admin/torrents'
     | '/settings/api-keys'
+    | '/settings/oauth-apps'
     | '/settings/password'
     | '/settings/profile'
     | '/settings/webdav'
+    | '/shows/$showId'
     | '/teams/invite'
     | '/admin/'
     | '/downloads/'
     | '/files/'
     | '/image-host/'
+    | '/movies/'
     | '/settings/'
     | '/shares/'
+    | '/shows/'
     | '/storages/'
     | '/tasks/'
+    | '/torrents/'
     | '/trash/'
     | '/users/'
     | '/admin/settings/email'
@@ -571,6 +661,7 @@ export interface FileRouteTypes {
     | '/teams/$teamId/ihost'
     | '/teams/$teamId/members'
     | '/teams/$teamId/settings'
+    | '/teams/$teamId/stremthru'
     | '/admin/settings/'
     | '/admin/storages/'
     | '/admin/teams/'
@@ -578,6 +669,7 @@ export interface FileRouteTypes {
     | '/teams/$teamId/'
   fileRoutesByTo: FileRoutesByTo
   to:
+    | '/oauth'
     | '/s'
     | '/u'
     | '/device'
@@ -586,6 +678,7 @@ export interface FileRouteTypes {
     | '/sign-in'
     | '/sign-up'
     | '/storage'
+    | '/oauth/consent'
     | '/s/$token'
     | '/store/checkout'
     | '/u/$username'
@@ -597,20 +690,25 @@ export interface FileRouteTypes {
     | '/admin/dashboard'
     | '/admin/downloaders'
     | '/admin/licensing'
-    | '/settings/agent-access'
+    | '/admin/torrents'
     | '/settings/api-keys'
+    | '/settings/oauth-apps'
     | '/settings/password'
     | '/settings/profile'
     | '/settings/webdav'
+    | '/shows/$showId'
     | '/teams/invite'
     | '/admin'
     | '/downloads'
     | '/files'
     | '/image-host'
+    | '/movies'
     | '/settings'
     | '/shares'
+    | '/shows'
     | '/storages'
     | '/tasks'
+    | '/torrents'
     | '/trash'
     | '/users'
     | '/admin/settings/email'
@@ -622,6 +720,7 @@ export interface FileRouteTypes {
     | '/teams/$teamId/ihost'
     | '/teams/$teamId/members'
     | '/teams/$teamId/settings'
+    | '/teams/$teamId/stremthru'
     | '/admin/settings'
     | '/admin/storages'
     | '/admin/teams'
@@ -629,7 +728,9 @@ export interface FileRouteTypes {
     | '/teams/$teamId'
   id:
     | '__root__'
+    | '/(auth)'
     | '/_authenticated'
+    | '/oauth'
     | '/s'
     | '/u'
     | '/device'
@@ -640,6 +741,7 @@ export interface FileRouteTypes {
     | '/(auth)/sign-in'
     | '/(auth)/sign-up'
     | '/_authenticated/storage'
+    | '/oauth/consent'
     | '/s/$token'
     | '/store/checkout'
     | '/u/$username'
@@ -652,20 +754,25 @@ export interface FileRouteTypes {
     | '/_authenticated/admin/dashboard'
     | '/_authenticated/admin/downloaders'
     | '/_authenticated/admin/licensing'
-    | '/_authenticated/settings/agent-access'
+    | '/_authenticated/admin/torrents'
     | '/_authenticated/settings/api-keys'
+    | '/_authenticated/settings/oauth-apps'
     | '/_authenticated/settings/password'
     | '/_authenticated/settings/profile'
     | '/_authenticated/settings/webdav'
+    | '/_authenticated/shows/$showId'
     | '/_authenticated/teams/invite'
     | '/_authenticated/admin/'
     | '/_authenticated/downloads/'
     | '/_authenticated/files/'
     | '/_authenticated/image-host/'
+    | '/_authenticated/movies/'
     | '/_authenticated/settings/'
     | '/_authenticated/shares/'
+    | '/_authenticated/shows/'
     | '/_authenticated/storages/'
     | '/_authenticated/tasks/'
+    | '/_authenticated/torrents/'
     | '/_authenticated/trash/'
     | '/_authenticated/users/'
     | '/_authenticated/admin/settings/email'
@@ -677,6 +784,7 @@ export interface FileRouteTypes {
     | '/_authenticated/teams/$teamId/ihost'
     | '/_authenticated/teams/$teamId/members'
     | '/_authenticated/teams/$teamId/settings'
+    | '/_authenticated/teams/$teamId/stremthru'
     | '/_authenticated/admin/settings/'
     | '/_authenticated/admin/storages/'
     | '/_authenticated/admin/teams/'
@@ -685,38 +793,22 @@ export interface FileRouteTypes {
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
+  authRouteRoute: typeof authRouteRouteWithChildren
   AuthenticatedRouteRoute: typeof AuthenticatedRouteRouteWithChildren
+  OauthRouteRoute: typeof OauthRouteRouteWithChildren
   SRouteRoute: typeof SRouteRouteWithChildren
   URouteRoute: typeof URouteRouteWithChildren
   DeviceRoute: typeof DeviceRoute
-  authForgotPasswordRoute: typeof authForgotPasswordRoute
-  authResetPasswordRoute: typeof authResetPasswordRoute
-  authSignInRoute: typeof authSignInRoute
-  authSignUpRoute: typeof authSignUpRoute
   StoreCheckoutRoute: typeof StoreCheckoutRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/device': {
-      id: '/device'
-      path: '/device'
-      fullPath: '/device'
-      preLoaderRoute: typeof DeviceRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/u': {
-      id: '/u'
-      path: '/u'
-      fullPath: '/u'
-      preLoaderRoute: typeof URouteRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/s': {
-      id: '/s'
-      path: '/s'
-      fullPath: '/s'
-      preLoaderRoute: typeof SRouteRouteImport
+    '/(auth)': {
+      id: '/(auth)'
+      path: ''
+      fullPath: ''
+      preLoaderRoute: typeof authRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_authenticated': {
@@ -726,60 +818,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/_authenticated/': {
-      id: '/_authenticated/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof AuthenticatedIndexRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/u/$username': {
-      id: '/u/$username'
-      path: '/$username'
-      fullPath: '/u/$username'
-      preLoaderRoute: typeof UUsernameRouteImport
-      parentRoute: typeof URouteRoute
-    }
-    '/store/checkout': {
-      id: '/store/checkout'
-      path: '/store/checkout'
-      fullPath: '/store/checkout'
-      preLoaderRoute: typeof StoreCheckoutRouteImport
+    '/device': {
+      id: '/device'
+      path: '/device'
+      fullPath: '/device'
+      preLoaderRoute: typeof DeviceRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/s/$token': {
-      id: '/s/$token'
-      path: '/$token'
-      fullPath: '/s/$token'
-      preLoaderRoute: typeof STokenRouteImport
-      parentRoute: typeof SRouteRoute
-    }
-    '/_authenticated/storage': {
-      id: '/_authenticated/storage'
-      path: '/storage'
-      fullPath: '/storage'
-      preLoaderRoute: typeof AuthenticatedStorageRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/(auth)/sign-up': {
-      id: '/(auth)/sign-up'
-      path: '/sign-up'
-      fullPath: '/sign-up'
-      preLoaderRoute: typeof authSignUpRouteImport
+    '/oauth': {
+      id: '/oauth'
+      path: '/oauth'
+      fullPath: '/oauth'
+      preLoaderRoute: typeof OauthRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/(auth)/sign-in': {
-      id: '/(auth)/sign-in'
-      path: '/sign-in'
-      fullPath: '/sign-in'
-      preLoaderRoute: typeof authSignInRouteImport
+    '/s': {
+      id: '/s'
+      path: '/s'
+      fullPath: '/s'
+      preLoaderRoute: typeof SRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/(auth)/reset-password': {
-      id: '/(auth)/reset-password'
-      path: '/reset-password'
-      fullPath: '/reset-password'
-      preLoaderRoute: typeof authResetPasswordRouteImport
+    '/u': {
+      id: '/u'
+      path: '/u'
+      fullPath: '/u'
+      preLoaderRoute: typeof URouteRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/(auth)/forgot-password': {
@@ -787,13 +851,34 @@ declare module '@tanstack/react-router' {
       path: '/forgot-password'
       fullPath: '/forgot-password'
       preLoaderRoute: typeof authForgotPasswordRouteImport
-      parentRoute: typeof rootRouteImport
+      parentRoute: typeof authRouteRoute
     }
-    '/_authenticated/settings': {
-      id: '/_authenticated/settings'
-      path: '/settings'
-      fullPath: '/settings'
-      preLoaderRoute: typeof AuthenticatedSettingsRouteRouteImport
+    '/(auth)/reset-password': {
+      id: '/(auth)/reset-password'
+      path: '/reset-password'
+      fullPath: '/reset-password'
+      preLoaderRoute: typeof authResetPasswordRouteImport
+      parentRoute: typeof authRouteRoute
+    }
+    '/(auth)/sign-in': {
+      id: '/(auth)/sign-in'
+      path: '/sign-in'
+      fullPath: '/sign-in'
+      preLoaderRoute: typeof authSignInRouteImport
+      parentRoute: typeof authRouteRoute
+    }
+    '/(auth)/sign-up': {
+      id: '/(auth)/sign-up'
+      path: '/sign-up'
+      fullPath: '/sign-up'
+      preLoaderRoute: typeof authSignUpRouteImport
+      parentRoute: typeof authRouteRoute
+    }
+    '/_authenticated/': {
+      id: '/_authenticated/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof AuthenticatedIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/admin': {
@@ -803,158 +888,53 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedAdminRouteRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/users/': {
-      id: '/_authenticated/users/'
-      path: '/users'
-      fullPath: '/users/'
-      preLoaderRoute: typeof AuthenticatedUsersIndexRouteImport
+    '/_authenticated/settings': {
+      id: '/_authenticated/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof AuthenticatedSettingsRouteRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/trash/': {
-      id: '/_authenticated/trash/'
-      path: '/trash'
-      fullPath: '/trash/'
-      preLoaderRoute: typeof AuthenticatedTrashIndexRouteImport
+    '/_authenticated/storage': {
+      id: '/_authenticated/storage'
+      path: '/storage'
+      fullPath: '/storage'
+      preLoaderRoute: typeof AuthenticatedStorageRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/tasks/': {
-      id: '/_authenticated/tasks/'
-      path: '/tasks'
-      fullPath: '/tasks/'
-      preLoaderRoute: typeof AuthenticatedTasksIndexRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
+    '/oauth/consent': {
+      id: '/oauth/consent'
+      path: '/consent'
+      fullPath: '/oauth/consent'
+      preLoaderRoute: typeof OauthConsentRouteImport
+      parentRoute: typeof OauthRouteRoute
     }
-    '/_authenticated/storages/': {
-      id: '/_authenticated/storages/'
-      path: '/storages'
-      fullPath: '/storages/'
-      preLoaderRoute: typeof AuthenticatedStoragesIndexRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
+    '/s/$token': {
+      id: '/s/$token'
+      path: '/$token'
+      fullPath: '/s/$token'
+      preLoaderRoute: typeof STokenRouteImport
+      parentRoute: typeof SRouteRoute
     }
-    '/_authenticated/shares/': {
-      id: '/_authenticated/shares/'
-      path: '/shares'
-      fullPath: '/shares/'
-      preLoaderRoute: typeof AuthenticatedSharesIndexRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
+    '/store/checkout': {
+      id: '/store/checkout'
+      path: '/store/checkout'
+      fullPath: '/store/checkout'
+      preLoaderRoute: typeof StoreCheckoutRouteImport
+      parentRoute: typeof rootRouteImport
     }
-    '/_authenticated/settings/': {
-      id: '/_authenticated/settings/'
-      path: '/'
-      fullPath: '/settings/'
-      preLoaderRoute: typeof AuthenticatedSettingsIndexRouteImport
-      parentRoute: typeof AuthenticatedSettingsRouteRoute
-    }
-    '/_authenticated/image-host/': {
-      id: '/_authenticated/image-host/'
-      path: '/image-host'
-      fullPath: '/image-host/'
-      preLoaderRoute: typeof AuthenticatedImageHostIndexRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/files/': {
-      id: '/_authenticated/files/'
-      path: '/files'
-      fullPath: '/files/'
-      preLoaderRoute: typeof AuthenticatedFilesIndexRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/downloads/': {
-      id: '/_authenticated/downloads/'
-      path: '/downloads'
-      fullPath: '/downloads/'
-      preLoaderRoute: typeof AuthenticatedDownloadsIndexRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
+    '/u/$username': {
+      id: '/u/$username'
+      path: '/$username'
+      fullPath: '/u/$username'
+      preLoaderRoute: typeof UUsernameRouteImport
+      parentRoute: typeof URouteRoute
     }
     '/_authenticated/admin/': {
       id: '/_authenticated/admin/'
       path: '/'
       fullPath: '/admin/'
       preLoaderRoute: typeof AuthenticatedAdminIndexRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/teams/invite': {
-      id: '/_authenticated/teams/invite'
-      path: '/teams/invite'
-      fullPath: '/teams/invite'
-      preLoaderRoute: typeof AuthenticatedTeamsInviteRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/settings/webdav': {
-      id: '/_authenticated/settings/webdav'
-      path: '/webdav'
-      fullPath: '/settings/webdav'
-      preLoaderRoute: typeof AuthenticatedSettingsWebdavRouteImport
-      parentRoute: typeof AuthenticatedSettingsRouteRoute
-    }
-    '/_authenticated/settings/profile': {
-      id: '/_authenticated/settings/profile'
-      path: '/profile'
-      fullPath: '/settings/profile'
-      preLoaderRoute: typeof AuthenticatedSettingsProfileRouteImport
-      parentRoute: typeof AuthenticatedSettingsRouteRoute
-    }
-    '/_authenticated/settings/password': {
-      id: '/_authenticated/settings/password'
-      path: '/password'
-      fullPath: '/settings/password'
-      preLoaderRoute: typeof AuthenticatedSettingsPasswordRouteImport
-      parentRoute: typeof AuthenticatedSettingsRouteRoute
-    }
-    '/_authenticated/settings/api-keys': {
-      id: '/_authenticated/settings/api-keys'
-      path: '/api-keys'
-      fullPath: '/settings/api-keys'
-      preLoaderRoute: typeof AuthenticatedSettingsApiKeysRouteImport
-      parentRoute: typeof AuthenticatedSettingsRouteRoute
-    }
-    '/_authenticated/settings/agent-access': {
-      id: '/_authenticated/settings/agent-access'
-      path: '/agent-access'
-      fullPath: '/settings/agent-access'
-      preLoaderRoute: typeof AuthenticatedSettingsAgentAccessRouteImport
-      parentRoute: typeof AuthenticatedSettingsRouteRoute
-    }
-    '/_authenticated/admin/licensing': {
-      id: '/_authenticated/admin/licensing'
-      path: '/licensing'
-      fullPath: '/admin/licensing'
-      preLoaderRoute: typeof AuthenticatedAdminLicensingRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/downloaders': {
-      id: '/_authenticated/admin/downloaders'
-      path: '/downloaders'
-      fullPath: '/admin/downloaders'
-      preLoaderRoute: typeof AuthenticatedAdminDownloadersRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/dashboard': {
-      id: '/_authenticated/admin/dashboard'
-      path: '/dashboard'
-      fullPath: '/admin/dashboard'
-      preLoaderRoute: typeof AuthenticatedAdminDashboardRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/audit': {
-      id: '/_authenticated/admin/audit'
-      path: '/audit'
-      fullPath: '/admin/audit'
-      preLoaderRoute: typeof AuthenticatedAdminAuditRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/announcement': {
-      id: '/_authenticated/admin/announcement'
-      path: '/announcement'
-      fullPath: '/admin/announcement'
-      preLoaderRoute: typeof AuthenticatedAdminAnnouncementRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/analytics': {
-      id: '/_authenticated/admin/analytics'
-      path: '/analytics'
-      fullPath: '/admin/analytics'
-      preLoaderRoute: typeof AuthenticatedAdminAnalyticsRouteImport
       parentRoute: typeof AuthenticatedAdminRouteRoute
     }
     '/_authenticated/admin/about': {
@@ -964,6 +944,160 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedAdminAboutRouteImport
       parentRoute: typeof AuthenticatedAdminRouteRoute
     }
+    '/_authenticated/admin/analytics': {
+      id: '/_authenticated/admin/analytics'
+      path: '/analytics'
+      fullPath: '/admin/analytics'
+      preLoaderRoute: typeof AuthenticatedAdminAnalyticsRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/announcement': {
+      id: '/_authenticated/admin/announcement'
+      path: '/announcement'
+      fullPath: '/admin/announcement'
+      preLoaderRoute: typeof AuthenticatedAdminAnnouncementRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/audit': {
+      id: '/_authenticated/admin/audit'
+      path: '/audit'
+      fullPath: '/admin/audit'
+      preLoaderRoute: typeof AuthenticatedAdminAuditRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/dashboard': {
+      id: '/_authenticated/admin/dashboard'
+      path: '/dashboard'
+      fullPath: '/admin/dashboard'
+      preLoaderRoute: typeof AuthenticatedAdminDashboardRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/downloaders': {
+      id: '/_authenticated/admin/downloaders'
+      path: '/downloaders'
+      fullPath: '/admin/downloaders'
+      preLoaderRoute: typeof AuthenticatedAdminDownloadersRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/licensing': {
+      id: '/_authenticated/admin/licensing'
+      path: '/licensing'
+      fullPath: '/admin/licensing'
+      preLoaderRoute: typeof AuthenticatedAdminLicensingRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/torrents': {
+      id: '/_authenticated/admin/torrents'
+      path: '/torrents'
+      fullPath: '/admin/torrents'
+      preLoaderRoute: typeof AuthenticatedAdminTorrentsRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/downloads/': {
+      id: '/_authenticated/downloads/'
+      path: '/downloads'
+      fullPath: '/downloads/'
+      preLoaderRoute: typeof AuthenticatedDownloadsIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/files/': {
+      id: '/_authenticated/files/'
+      path: '/files'
+      fullPath: '/files/'
+      preLoaderRoute: typeof AuthenticatedFilesIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/image-host/': {
+      id: '/_authenticated/image-host/'
+      path: '/image-host'
+      fullPath: '/image-host/'
+      preLoaderRoute: typeof AuthenticatedImageHostIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/movies/': {
+      id: '/_authenticated/movies/'
+      path: '/movies'
+      fullPath: '/movies/'
+      preLoaderRoute: typeof AuthenticatedMoviesIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/settings/': {
+      id: '/_authenticated/settings/'
+      path: '/'
+      fullPath: '/settings/'
+      preLoaderRoute: typeof AuthenticatedSettingsIndexRouteImport
+      parentRoute: typeof AuthenticatedSettingsRouteRoute
+    }
+    '/_authenticated/settings/api-keys': {
+      id: '/_authenticated/settings/api-keys'
+      path: '/api-keys'
+      fullPath: '/settings/api-keys'
+      preLoaderRoute: typeof AuthenticatedSettingsApiKeysRouteImport
+      parentRoute: typeof AuthenticatedSettingsRouteRoute
+    }
+    '/_authenticated/settings/oauth-apps': {
+      id: '/_authenticated/settings/oauth-apps'
+      path: '/oauth-apps'
+      fullPath: '/settings/oauth-apps'
+      preLoaderRoute: typeof AuthenticatedSettingsOauthAppsRouteImport
+      parentRoute: typeof AuthenticatedSettingsRouteRoute
+    }
+    '/_authenticated/settings/password': {
+      id: '/_authenticated/settings/password'
+      path: '/password'
+      fullPath: '/settings/password'
+      preLoaderRoute: typeof AuthenticatedSettingsPasswordRouteImport
+      parentRoute: typeof AuthenticatedSettingsRouteRoute
+    }
+    '/_authenticated/settings/profile': {
+      id: '/_authenticated/settings/profile'
+      path: '/profile'
+      fullPath: '/settings/profile'
+      preLoaderRoute: typeof AuthenticatedSettingsProfileRouteImport
+      parentRoute: typeof AuthenticatedSettingsRouteRoute
+    }
+    '/_authenticated/settings/webdav': {
+      id: '/_authenticated/settings/webdav'
+      path: '/webdav'
+      fullPath: '/settings/webdav'
+      preLoaderRoute: typeof AuthenticatedSettingsWebdavRouteImport
+      parentRoute: typeof AuthenticatedSettingsRouteRoute
+    }
+    '/_authenticated/shares/': {
+      id: '/_authenticated/shares/'
+      path: '/shares'
+      fullPath: '/shares/'
+      preLoaderRoute: typeof AuthenticatedSharesIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/shows/': {
+      id: '/_authenticated/shows/'
+      path: '/shows'
+      fullPath: '/shows/'
+      preLoaderRoute: typeof AuthenticatedShowsIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/shows/$showId': {
+      id: '/_authenticated/shows/$showId'
+      path: '/shows/$showId'
+      fullPath: '/shows/$showId'
+      preLoaderRoute: typeof AuthenticatedShowsShowIdRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/storages/': {
+      id: '/_authenticated/storages/'
+      path: '/storages'
+      fullPath: '/storages/'
+      preLoaderRoute: typeof AuthenticatedStoragesIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/tasks/': {
+      id: '/_authenticated/tasks/'
+      path: '/tasks'
+      fullPath: '/tasks/'
+      preLoaderRoute: typeof AuthenticatedTasksIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/teams/$teamId': {
       id: '/_authenticated/teams/$teamId'
       path: '/teams/$teamId'
@@ -971,95 +1105,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedTeamsTeamIdRouteRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/teams/$teamId/': {
-      id: '/_authenticated/teams/$teamId/'
-      path: '/'
-      fullPath: '/teams/$teamId/'
-      preLoaderRoute: typeof AuthenticatedTeamsTeamIdIndexRouteImport
-      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    '/_authenticated/teams/invite': {
+      id: '/_authenticated/teams/invite'
+      path: '/teams/invite'
+      fullPath: '/teams/invite'
+      preLoaderRoute: typeof AuthenticatedTeamsInviteRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/admin/users/': {
-      id: '/_authenticated/admin/users/'
+    '/_authenticated/torrents/': {
+      id: '/_authenticated/torrents/'
+      path: '/torrents'
+      fullPath: '/torrents/'
+      preLoaderRoute: typeof AuthenticatedTorrentsIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/trash/': {
+      id: '/_authenticated/trash/'
+      path: '/trash'
+      fullPath: '/trash/'
+      preLoaderRoute: typeof AuthenticatedTrashIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/users/': {
+      id: '/_authenticated/users/'
       path: '/users'
-      fullPath: '/admin/users/'
-      preLoaderRoute: typeof AuthenticatedAdminUsersIndexRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/teams/': {
-      id: '/_authenticated/admin/teams/'
-      path: '/teams'
-      fullPath: '/admin/teams/'
-      preLoaderRoute: typeof AuthenticatedAdminTeamsIndexRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/storages/': {
-      id: '/_authenticated/admin/storages/'
-      path: '/storages'
-      fullPath: '/admin/storages/'
-      preLoaderRoute: typeof AuthenticatedAdminStoragesIndexRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
+      fullPath: '/users/'
+      preLoaderRoute: typeof AuthenticatedUsersIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/admin/settings/': {
       id: '/_authenticated/admin/settings/'
       path: '/settings'
       fullPath: '/admin/settings/'
       preLoaderRoute: typeof AuthenticatedAdminSettingsIndexRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/teams/$teamId/settings': {
-      id: '/_authenticated/teams/$teamId/settings'
-      path: '/settings'
-      fullPath: '/teams/$teamId/settings'
-      preLoaderRoute: typeof AuthenticatedTeamsTeamIdSettingsRouteImport
-      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
-    }
-    '/_authenticated/teams/$teamId/members': {
-      id: '/_authenticated/teams/$teamId/members'
-      path: '/members'
-      fullPath: '/teams/$teamId/members'
-      preLoaderRoute: typeof AuthenticatedTeamsTeamIdMembersRouteImport
-      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
-    }
-    '/_authenticated/teams/$teamId/ihost': {
-      id: '/_authenticated/teams/$teamId/ihost'
-      path: '/ihost'
-      fullPath: '/teams/$teamId/ihost'
-      preLoaderRoute: typeof AuthenticatedTeamsTeamIdIhostRouteImport
-      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
-    }
-    '/_authenticated/teams/$teamId/billing': {
-      id: '/_authenticated/teams/$teamId/billing'
-      path: '/billing'
-      fullPath: '/teams/$teamId/billing'
-      preLoaderRoute: typeof AuthenticatedTeamsTeamIdBillingRouteImport
-      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
-    }
-    '/_authenticated/teams/$teamId/activity': {
-      id: '/_authenticated/teams/$teamId/activity'
-      path: '/activity'
-      fullPath: '/teams/$teamId/activity'
-      preLoaderRoute: typeof AuthenticatedTeamsTeamIdActivityRouteImport
-      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
-    }
-    '/_authenticated/admin/users/$userId': {
-      id: '/_authenticated/admin/users/$userId'
-      path: '/users/$userId'
-      fullPath: '/admin/users/$userId'
-      preLoaderRoute: typeof AuthenticatedAdminUsersUserIdRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/teams/$orgId': {
-      id: '/_authenticated/admin/teams/$orgId'
-      path: '/teams/$orgId'
-      fullPath: '/admin/teams/$orgId'
-      preLoaderRoute: typeof AuthenticatedAdminTeamsOrgIdRouteImport
-      parentRoute: typeof AuthenticatedAdminRouteRoute
-    }
-    '/_authenticated/admin/settings/oauth': {
-      id: '/_authenticated/admin/settings/oauth'
-      path: '/settings/oauth'
-      fullPath: '/admin/settings/oauth'
-      preLoaderRoute: typeof AuthenticatedAdminSettingsOauthRouteImport
       parentRoute: typeof AuthenticatedAdminRouteRoute
     }
     '/_authenticated/admin/settings/email': {
@@ -1069,8 +1147,117 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedAdminSettingsEmailRouteImport
       parentRoute: typeof AuthenticatedAdminRouteRoute
     }
+    '/_authenticated/admin/settings/oauth': {
+      id: '/_authenticated/admin/settings/oauth'
+      path: '/settings/oauth'
+      fullPath: '/admin/settings/oauth'
+      preLoaderRoute: typeof AuthenticatedAdminSettingsOauthRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/storages/': {
+      id: '/_authenticated/admin/storages/'
+      path: '/storages'
+      fullPath: '/admin/storages/'
+      preLoaderRoute: typeof AuthenticatedAdminStoragesIndexRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/teams/': {
+      id: '/_authenticated/admin/teams/'
+      path: '/teams'
+      fullPath: '/admin/teams/'
+      preLoaderRoute: typeof AuthenticatedAdminTeamsIndexRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/teams/$orgId': {
+      id: '/_authenticated/admin/teams/$orgId'
+      path: '/teams/$orgId'
+      fullPath: '/admin/teams/$orgId'
+      preLoaderRoute: typeof AuthenticatedAdminTeamsOrgIdRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/users/': {
+      id: '/_authenticated/admin/users/'
+      path: '/users'
+      fullPath: '/admin/users/'
+      preLoaderRoute: typeof AuthenticatedAdminUsersIndexRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/admin/users/$userId': {
+      id: '/_authenticated/admin/users/$userId'
+      path: '/users/$userId'
+      fullPath: '/admin/users/$userId'
+      preLoaderRoute: typeof AuthenticatedAdminUsersUserIdRouteImport
+      parentRoute: typeof AuthenticatedAdminRouteRoute
+    }
+    '/_authenticated/teams/$teamId/': {
+      id: '/_authenticated/teams/$teamId/'
+      path: '/'
+      fullPath: '/teams/$teamId/'
+      preLoaderRoute: typeof AuthenticatedTeamsTeamIdIndexRouteImport
+      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    }
+    '/_authenticated/teams/$teamId/activity': {
+      id: '/_authenticated/teams/$teamId/activity'
+      path: '/activity'
+      fullPath: '/teams/$teamId/activity'
+      preLoaderRoute: typeof AuthenticatedTeamsTeamIdActivityRouteImport
+      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    }
+    '/_authenticated/teams/$teamId/billing': {
+      id: '/_authenticated/teams/$teamId/billing'
+      path: '/billing'
+      fullPath: '/teams/$teamId/billing'
+      preLoaderRoute: typeof AuthenticatedTeamsTeamIdBillingRouteImport
+      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    }
+    '/_authenticated/teams/$teamId/ihost': {
+      id: '/_authenticated/teams/$teamId/ihost'
+      path: '/ihost'
+      fullPath: '/teams/$teamId/ihost'
+      preLoaderRoute: typeof AuthenticatedTeamsTeamIdIhostRouteImport
+      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    }
+    '/_authenticated/teams/$teamId/members': {
+      id: '/_authenticated/teams/$teamId/members'
+      path: '/members'
+      fullPath: '/teams/$teamId/members'
+      preLoaderRoute: typeof AuthenticatedTeamsTeamIdMembersRouteImport
+      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    }
+    '/_authenticated/teams/$teamId/settings': {
+      id: '/_authenticated/teams/$teamId/settings'
+      path: '/settings'
+      fullPath: '/teams/$teamId/settings'
+      preLoaderRoute: typeof AuthenticatedTeamsTeamIdSettingsRouteImport
+      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    }
+    '/_authenticated/teams/$teamId/stremthru': {
+      id: '/_authenticated/teams/$teamId/stremthru'
+      path: '/stremthru'
+      fullPath: '/teams/$teamId/stremthru'
+      preLoaderRoute: typeof AuthenticatedTeamsTeamIdStremthruRouteImport
+      parentRoute: typeof AuthenticatedTeamsTeamIdRouteRoute
+    }
   }
 }
+
+interface authRouteRouteChildren {
+  authForgotPasswordRoute: typeof authForgotPasswordRoute
+  authResetPasswordRoute: typeof authResetPasswordRoute
+  authSignInRoute: typeof authSignInRoute
+  authSignUpRoute: typeof authSignUpRoute
+}
+
+const authRouteRouteChildren: authRouteRouteChildren = {
+  authForgotPasswordRoute: authForgotPasswordRoute,
+  authResetPasswordRoute: authResetPasswordRoute,
+  authSignInRoute: authSignInRoute,
+  authSignUpRoute: authSignUpRoute,
+}
+
+const authRouteRouteWithChildren = authRouteRoute._addFileChildren(
+  authRouteRouteChildren,
+)
 
 interface AuthenticatedAdminRouteRouteChildren {
   AuthenticatedAdminAboutRoute: typeof AuthenticatedAdminAboutRoute
@@ -1080,6 +1267,7 @@ interface AuthenticatedAdminRouteRouteChildren {
   AuthenticatedAdminDashboardRoute: typeof AuthenticatedAdminDashboardRoute
   AuthenticatedAdminDownloadersRoute: typeof AuthenticatedAdminDownloadersRoute
   AuthenticatedAdminLicensingRoute: typeof AuthenticatedAdminLicensingRoute
+  AuthenticatedAdminTorrentsRoute: typeof AuthenticatedAdminTorrentsRoute
   AuthenticatedAdminIndexRoute: typeof AuthenticatedAdminIndexRoute
   AuthenticatedAdminSettingsEmailRoute: typeof AuthenticatedAdminSettingsEmailRoute
   AuthenticatedAdminSettingsOauthRoute: typeof AuthenticatedAdminSettingsOauthRoute
@@ -1100,6 +1288,7 @@ const AuthenticatedAdminRouteRouteChildren: AuthenticatedAdminRouteRouteChildren
     AuthenticatedAdminDashboardRoute: AuthenticatedAdminDashboardRoute,
     AuthenticatedAdminDownloadersRoute: AuthenticatedAdminDownloadersRoute,
     AuthenticatedAdminLicensingRoute: AuthenticatedAdminLicensingRoute,
+    AuthenticatedAdminTorrentsRoute: AuthenticatedAdminTorrentsRoute,
     AuthenticatedAdminIndexRoute: AuthenticatedAdminIndexRoute,
     AuthenticatedAdminSettingsEmailRoute: AuthenticatedAdminSettingsEmailRoute,
     AuthenticatedAdminSettingsOauthRoute: AuthenticatedAdminSettingsOauthRoute,
@@ -1117,8 +1306,8 @@ const AuthenticatedAdminRouteRouteWithChildren =
   )
 
 interface AuthenticatedSettingsRouteRouteChildren {
-  AuthenticatedSettingsAgentAccessRoute: typeof AuthenticatedSettingsAgentAccessRoute
   AuthenticatedSettingsApiKeysRoute: typeof AuthenticatedSettingsApiKeysRoute
+  AuthenticatedSettingsOauthAppsRoute: typeof AuthenticatedSettingsOauthAppsRoute
   AuthenticatedSettingsPasswordRoute: typeof AuthenticatedSettingsPasswordRoute
   AuthenticatedSettingsProfileRoute: typeof AuthenticatedSettingsProfileRoute
   AuthenticatedSettingsWebdavRoute: typeof AuthenticatedSettingsWebdavRoute
@@ -1127,9 +1316,8 @@ interface AuthenticatedSettingsRouteRouteChildren {
 
 const AuthenticatedSettingsRouteRouteChildren: AuthenticatedSettingsRouteRouteChildren =
   {
-    AuthenticatedSettingsAgentAccessRoute:
-      AuthenticatedSettingsAgentAccessRoute,
     AuthenticatedSettingsApiKeysRoute: AuthenticatedSettingsApiKeysRoute,
+    AuthenticatedSettingsOauthAppsRoute: AuthenticatedSettingsOauthAppsRoute,
     AuthenticatedSettingsPasswordRoute: AuthenticatedSettingsPasswordRoute,
     AuthenticatedSettingsProfileRoute: AuthenticatedSettingsProfileRoute,
     AuthenticatedSettingsWebdavRoute: AuthenticatedSettingsWebdavRoute,
@@ -1147,6 +1335,7 @@ interface AuthenticatedTeamsTeamIdRouteRouteChildren {
   AuthenticatedTeamsTeamIdIhostRoute: typeof AuthenticatedTeamsTeamIdIhostRoute
   AuthenticatedTeamsTeamIdMembersRoute: typeof AuthenticatedTeamsTeamIdMembersRoute
   AuthenticatedTeamsTeamIdSettingsRoute: typeof AuthenticatedTeamsTeamIdSettingsRoute
+  AuthenticatedTeamsTeamIdStremthruRoute: typeof AuthenticatedTeamsTeamIdStremthruRoute
   AuthenticatedTeamsTeamIdIndexRoute: typeof AuthenticatedTeamsTeamIdIndexRoute
 }
 
@@ -1159,6 +1348,8 @@ const AuthenticatedTeamsTeamIdRouteRouteChildren: AuthenticatedTeamsTeamIdRouteR
     AuthenticatedTeamsTeamIdMembersRoute: AuthenticatedTeamsTeamIdMembersRoute,
     AuthenticatedTeamsTeamIdSettingsRoute:
       AuthenticatedTeamsTeamIdSettingsRoute,
+    AuthenticatedTeamsTeamIdStremthruRoute:
+      AuthenticatedTeamsTeamIdStremthruRoute,
     AuthenticatedTeamsTeamIdIndexRoute: AuthenticatedTeamsTeamIdIndexRoute,
   }
 
@@ -1173,13 +1364,17 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedStorageRoute: typeof AuthenticatedStorageRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
   AuthenticatedTeamsTeamIdRouteRoute: typeof AuthenticatedTeamsTeamIdRouteRouteWithChildren
+  AuthenticatedShowsShowIdRoute: typeof AuthenticatedShowsShowIdRoute
   AuthenticatedTeamsInviteRoute: typeof AuthenticatedTeamsInviteRoute
   AuthenticatedDownloadsIndexRoute: typeof AuthenticatedDownloadsIndexRoute
   AuthenticatedFilesIndexRoute: typeof AuthenticatedFilesIndexRoute
   AuthenticatedImageHostIndexRoute: typeof AuthenticatedImageHostIndexRoute
+  AuthenticatedMoviesIndexRoute: typeof AuthenticatedMoviesIndexRoute
   AuthenticatedSharesIndexRoute: typeof AuthenticatedSharesIndexRoute
+  AuthenticatedShowsIndexRoute: typeof AuthenticatedShowsIndexRoute
   AuthenticatedStoragesIndexRoute: typeof AuthenticatedStoragesIndexRoute
   AuthenticatedTasksIndexRoute: typeof AuthenticatedTasksIndexRoute
+  AuthenticatedTorrentsIndexRoute: typeof AuthenticatedTorrentsIndexRoute
   AuthenticatedTrashIndexRoute: typeof AuthenticatedTrashIndexRoute
   AuthenticatedUsersIndexRoute: typeof AuthenticatedUsersIndexRoute
 }
@@ -1191,19 +1386,35 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
   AuthenticatedTeamsTeamIdRouteRoute:
     AuthenticatedTeamsTeamIdRouteRouteWithChildren,
+  AuthenticatedShowsShowIdRoute: AuthenticatedShowsShowIdRoute,
   AuthenticatedTeamsInviteRoute: AuthenticatedTeamsInviteRoute,
   AuthenticatedDownloadsIndexRoute: AuthenticatedDownloadsIndexRoute,
   AuthenticatedFilesIndexRoute: AuthenticatedFilesIndexRoute,
   AuthenticatedImageHostIndexRoute: AuthenticatedImageHostIndexRoute,
+  AuthenticatedMoviesIndexRoute: AuthenticatedMoviesIndexRoute,
   AuthenticatedSharesIndexRoute: AuthenticatedSharesIndexRoute,
+  AuthenticatedShowsIndexRoute: AuthenticatedShowsIndexRoute,
   AuthenticatedStoragesIndexRoute: AuthenticatedStoragesIndexRoute,
   AuthenticatedTasksIndexRoute: AuthenticatedTasksIndexRoute,
+  AuthenticatedTorrentsIndexRoute: AuthenticatedTorrentsIndexRoute,
   AuthenticatedTrashIndexRoute: AuthenticatedTrashIndexRoute,
   AuthenticatedUsersIndexRoute: AuthenticatedUsersIndexRoute,
 }
 
 const AuthenticatedRouteRouteWithChildren =
   AuthenticatedRouteRoute._addFileChildren(AuthenticatedRouteRouteChildren)
+
+interface OauthRouteRouteChildren {
+  OauthConsentRoute: typeof OauthConsentRoute
+}
+
+const OauthRouteRouteChildren: OauthRouteRouteChildren = {
+  OauthConsentRoute: OauthConsentRoute,
+}
+
+const OauthRouteRouteWithChildren = OauthRouteRoute._addFileChildren(
+  OauthRouteRouteChildren,
+)
 
 interface SRouteRouteChildren {
   STokenRoute: typeof STokenRoute
@@ -1228,14 +1439,12 @@ const URouteRouteWithChildren =
   URouteRoute._addFileChildren(URouteRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
+  authRouteRoute: authRouteRouteWithChildren,
   AuthenticatedRouteRoute: AuthenticatedRouteRouteWithChildren,
+  OauthRouteRoute: OauthRouteRouteWithChildren,
   SRouteRoute: SRouteRouteWithChildren,
   URouteRoute: URouteRouteWithChildren,
   DeviceRoute: DeviceRoute,
-  authForgotPasswordRoute: authForgotPasswordRoute,
-  authResetPasswordRoute: authResetPasswordRoute,
-  authSignInRoute: authSignInRoute,
-  authSignUpRoute: authSignUpRoute,
   StoreCheckoutRoute: StoreCheckoutRoute,
 }
 export const routeTree = rootRouteImport

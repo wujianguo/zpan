@@ -1,11 +1,26 @@
-import { OpenAPIHono, z } from '@hono/zod-openapi'
-import { type BrandingField, type BrandingThemeMode, isBrandingThemePresetId } from '../../../shared/types'
-import { requireAdmin } from '../../middleware/auth'
-import type { Env } from '../../middleware/platform'
+import { z } from '@hono/zod-openapi'
+import { AuthorizationScope } from '@shared/authorization'
+import {
+  BRANDING_STYLE_LEVELS,
+  BRANDING_STYLE_OPTIONS,
+  type BrandingField,
+  type BrandingThemeMode,
+  isBrandingStyleLevel,
+  isBrandingThemePresetId,
+} from '../../../shared/types'
 import { requireFeature } from '../../middleware/require-feature'
-import { AppError, badRequest, payloadTooLarge, unsupportedMediaType } from '../../usecases/ports'
-import { applyBrandingUpdate, resetBranding, type ThemeUpdate } from '../../usecases/site/branding'
+import {
+  AppError,
+  badRequest,
+  type ErrorMessage,
+  msg,
+  payloadTooLarge,
+  textMessage,
+  unsupportedMediaType,
+} from '../../usecases/ports'
+import { applyBrandingUpdate, resetBranding, type ThemeField, type ThemeUpdate } from '../../usecases/site/branding'
 import { authRoute, errorResponse, jsonContent } from '../openapi'
+import { createRouter } from '../router'
 
 const brandingThemeValuesSchema = z.object({
   primary_color: z.string(),
@@ -26,6 +41,13 @@ const brandingConfigSchema = z
       preset: z.string(),
       custom: brandingThemeValuesSchema.nullable(),
       configured: z.boolean(),
+      style: z.object({
+        radius: z.enum(BRANDING_STYLE_LEVELS.radius),
+        button: z.enum(BRANDING_STYLE_LEVELS.button),
+        depth: z.enum(BRANDING_STYLE_LEVELS.depth),
+        signin_background: z.enum(BRANDING_STYLE_LEVELS.signin_background),
+        wordmark: z.enum(BRANDING_STYLE_LEVELS.wordmark),
+      }),
     }),
   })
   .openapi('BrandingConfig')
@@ -55,18 +77,21 @@ const CUSTOM_THEME_FIELDS = [
 
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/
 
-function parseThemeUpdate(form: FormData): { ok: true; values: ThemeUpdate } | { ok: false; error: string } {
+type ThemeRejection = { ok: false; field: ThemeField; error: ErrorMessage }
+
+function parseThemeUpdate(form: FormData): { ok: true; values: ThemeUpdate } | ThemeRejection {
   const values: ThemeUpdate = {}
   const mode = form.get('theme_mode')
   if (mode !== null) {
-    if (mode !== 'preset' && mode !== 'custom') return { ok: false, error: 'theme_mode must be preset or custom' }
+    if (mode !== 'preset' && mode !== 'custom')
+      return { ok: false, field: 'theme_mode', error: 'Choose a preset or a custom theme' }
     values.theme_mode = mode as BrandingThemeMode
   }
 
   const preset = form.get('theme_preset')
   if (preset !== null) {
     if (typeof preset !== 'string' || !isBrandingThemePresetId(preset)) {
-      return { ok: false, error: 'theme_preset is invalid' }
+      return { ok: false, field: 'theme_preset', error: 'Choose one of the theme presets' }
     }
     values.theme_preset = preset
   }
@@ -75,14 +100,24 @@ function parseThemeUpdate(form: FormData): { ok: true; values: ThemeUpdate } | {
     const value = form.get(field)
     if (value === null) continue
     if (typeof value !== 'string' || !HEX_COLOR_RE.test(value)) {
-      return { ok: false, error: `${field} must be a CSS hex color` }
+      return { ok: false, field, error: 'Enter a hex color, such as #1a73e8' }
+    }
+    values[field] = value
+  }
+
+  for (const option of BRANDING_STYLE_OPTIONS) {
+    const field = `theme_${option}` as const
+    const value = form.get(field)
+    if (value === null) continue
+    if (typeof value !== 'string' || !isBrandingStyleLevel(option, value)) {
+      return { ok: false, field, error: 'Choose one of the style levels' }
     }
     values[field] = value
   }
 
   if (values.theme_mode === 'custom') {
     for (const field of CUSTOM_THEME_FIELDS) {
-      if (!values[field]) return { ok: false, error: `${field} is required for custom theme` }
+      if (!values[field]) return { ok: false, field, error: 'Enter a color for the custom theme' }
     }
   }
 
@@ -90,14 +125,14 @@ function parseThemeUpdate(form: FormData): { ok: true; values: ThemeUpdate } | {
 }
 
 const updateRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.BRANDING_UPDATE], siteRole: 'admin' },
   {
     operationId: 'updateBranding',
     summary: 'Update branding',
     tags: ['Branding'],
     method: 'put',
     path: '/',
-    middleware: [requireAdmin, requireFeature('white_label')] as const,
+    middleware: [requireFeature('white_label')] as const,
     // Body is multipart/form-data (logo/favicon files + theme fields); parsed
     // directly in the handler rather than via a request schema (the form validator
     // conflicts with formData()).
@@ -112,14 +147,14 @@ const updateRoute = authRoute(
 )
 
 const resetRoute = authRoute(
-  { access: 'admin' },
+  { scopes: [AuthorizationScope.BRANDING_UPDATE], siteRole: 'admin' },
   {
     operationId: 'resetBrandingField',
     summary: 'Reset a branding field',
     tags: ['Branding'],
     method: 'delete',
     path: '/{field}',
-    middleware: [requireAdmin, requireFeature('white_label')] as const,
+    middleware: [requireFeature('white_label')] as const,
     request: { params: z.object({ field: z.string() }) },
     responses: {
       204: { description: 'Reset field' },
@@ -129,7 +164,7 @@ const resetRoute = authRoute(
 )
 
 // Admin — requires auth + admin role + white_label feature.
-export const brandingAdmin = new OpenAPIHono<Env>()
+export const brandingAdmin = createRouter()
   .openapi(updateRoute, async (c) => {
     if (!c.req.header('content-type')?.includes('multipart/form-data')) {
       throw unsupportedMediaType('Expected multipart/form-data')
@@ -137,11 +172,11 @@ export const brandingAdmin = new OpenAPIHono<Env>()
     const form = await c.req.formData()
 
     const themeUpdate = parseThemeUpdate(form)
-    if (!themeUpdate.ok) throw new AppError(422, themeUpdate.error)
+    if (!themeUpdate.ok) throw new AppError(422, themeUpdate.error, { metadata: { field: themeUpdate.field } })
 
     const wordmarkRaw = form.get('wordmark_text')
     if (typeof wordmarkRaw === 'string' && wordmarkRaw.length > 24) {
-      throw new AppError(422, 'wordmark_text must be 24 characters or fewer')
+      throw new AppError(422, 'Keep the wordmark to 24 characters or fewer', { metadata: { field: 'wordmark_text' } })
     }
 
     const hidePoweredByRaw = form.get('hide_powered_by')
@@ -156,15 +191,16 @@ export const brandingAdmin = new OpenAPIHono<Env>()
       theme: themeUpdate.values,
     })
     if (!result.ok) {
-      if (result.status === 413) throw payloadTooLarge(result.error)
-      throw badRequest(result.error)
+      const base =
+        result.status === 413 ? payloadTooLarge(textMessage(result.error)) : badRequest(textMessage(result.error))
+      throw new AppError(base.httpStatus, base.text, { ...base.meta, metadata: { field: result.field } })
     }
     return c.json(result.config, 200)
   })
   .openapi(resetRoute, async (c) => {
     const rawField = c.req.valid('param').field
     if (!VALID_RESET_FIELDS.has(rawField as BrandingField)) {
-      throw badRequest(`Invalid field. Valid fields: ${[...VALID_RESET_FIELDS].join(', ')}`)
+      throw badRequest(msg('Invalid field. Valid fields: {fields}', { fields: [...VALID_RESET_FIELDS].join(', ') }))
     }
     await resetBranding(c.get('deps'), {
       field: rawField as BrandingField,
