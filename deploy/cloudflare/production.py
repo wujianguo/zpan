@@ -46,7 +46,11 @@ def sql(statement):
 
 
 def public(path, method="GET"):
-    request = urllib.request.Request(ORIGIN + path, method=method)
+    request = urllib.request.Request(
+        ORIGIN + path, method=method, headers={
+            "User-Agent": "zpan-production-verifier/1.0",
+        },
+    )
     try:
         response = urllib.request.urlopen(request, timeout=60)
     except urllib.error.HTTPError as error:
@@ -57,7 +61,7 @@ def public(path, method="GET"):
 
 def public_config():
     status, _, body = public("/api/configz")
-    require(status == 200, "Public configuration is unavailable")
+    require(status == 200, f"Public configuration is unavailable: HTTP {status}")
     config = json.loads(body)
     return {"auth": config["auth"], "services": config["services"]}
 
